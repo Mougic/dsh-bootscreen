@@ -1,0 +1,1 @@
+{"compilerOptions":{"allowImportingTsExtensions":true,"forceConsistentCasingInFileNames":true,"lib":["ES2022"],"module":"NodeNext","moduleResolution":"NodeNext","noEmit":true,"noImplicitAny":false,"skipLibCheck":true,"strict":true,"target":"ES2022","types":["node"]},"exclude":["node_modules","lib","src/client","src/tests"],"include":["src/core/**/*.ts","src/host/**/*.ts"]}

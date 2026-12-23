@@ -1,0 +1,6 @@
+# DSH BootScreen 组合包补丁层（dsh-bootscreen）
+# 三处 id 必须完全一致：package.json name、本文件 insert id/name、lib/client.js 的 load id。
+# 从 profile 的 bundles 列表移除本包即等于卸载插件。
+- insert:
+    - id: dsh-bootscreen
+      name: dsh-bootscreen
