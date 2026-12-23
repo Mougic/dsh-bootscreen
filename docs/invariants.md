@@ -17,3 +17,12 @@
 - INV-B13 连续熔断自动安全：最近 3 次启动 ≥2 次熔断，下次自动安全模式。（core.test）
 - INV-B14 淡出双保险：CSS transition +（淡出时长+200ms）定时器强制销毁；页面隐藏直接熔断销毁。（client 逻辑，真机确认）
 - INV-B15 覆盖窗口如实：界面已就绪时不展示；不宣称覆盖宿主首屏前空白。（README + client 逻辑，真机确认）
+
+- INV-B16 就绪可见性：隐藏/上半屏裸 textarea/自有节点不报就绪；composer 语义优先。（client.test 纯函数 + client 逻辑，真机确认）
+- INV-B17 入口自救：配置损坏/禁用时设置入口与快捷键仍可用，展示层照旧跳过。（client 逻辑，真机确认）
+- INV-B18 后台不计熔断：hidden-skip 不计入连续熔断统计。（core.test）
+- INV-B19 Range 播放：合法 Range 206 分段，越界/非法 416，不整文件进内存。（host.test）
+- INV-B20 子按钮降级：注入歧义/失败/超限自动回退悬浮按钮+快捷键，永不唯一入口，异常不影响启动层。（client.test 纯函数 + 真机截图校准）
+- INV-B21 网络与缓存：https-only 拒内网，安全模式整表忽略且不写缓存，LRU 超限淘汰，索引不存 URL 全文。（core/host.test）
+- INV-B22 诊断脱敏：诊断复制不含路径/URL 全文/文字内容。（client/host.test）
+- INV-B23 图标不静默：桌面图标只经用户下载图标包/脚本，favicon 同步默认关、关/卸载恢复。（client 逻辑，真机确认）

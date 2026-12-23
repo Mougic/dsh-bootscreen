@@ -1,5 +1,17 @@
 // config.ts — 配置 schema、默认值、校验/钳制、导入导出、恢复默认（纯逻辑）
 export type LoopMode = "list" | "single" | "once";
+export type Language = "zh-CN" | "en";
+/** 设置入口档位：auto=官方设置子按钮注入成功则隐藏悬浮按钮、失败自动出现；always=悬浮按钮常显；never=不显示悬浮按钮。 */
+export type EntryMode = "auto" | "always" | "never";
+export type TextPosition =
+  | "top-left" | "top-center" | "top-right"
+  | "center"
+  | "bottom-left" | "bottom-center" | "bottom-right";
+export type TextAlign = "left" | "center" | "right";
+export const TEXT_POSITIONS: readonly TextPosition[] = [
+  "top-left", "top-center", "top-right", "center", "bottom-left", "bottom-center", "bottom-right",
+];
+export const TEXT_ALIGNS: readonly TextAlign[] = ["left", "center", "right"];
 export interface PlaylistItem {
   id: string;
   kind: "video" | "image";
@@ -12,12 +24,17 @@ export interface BootConfig {
   schemaVersion: 1;
   enabled: boolean;
   safeMode: boolean;
+  language: Language;
+  entryMode: EntryMode;
+  /** 与 entryMode 同步的兼容字段（旧 client 只认它）：entryMode!=="never" 时为 true。 */
   showSettingsEntry: boolean;
+  /** 页内 favicon/标题同步，默认关（不动宿主页面元素，除非用户显式开启）。 */
+  faviconSync: boolean;
   timing: { fallbackMs: number; hardLimitMs: number; minShowMs: number; fadeOutMs: number };
   playlist: PlaylistItem[];
   loop: LoopMode;
   audio: { volume: number; videoSound: boolean; bgm: { enabled: boolean; ref: string | null; volume: number } };
-  text: { content: string; position: string; fontSize: number; opacity: number; align: string };
+  text: { content: string; position: TextPosition; fontSize: number; opacity: number; align: TextAlign };
   cache: { enabled: boolean; maxBytes: number };
   readiness: { domSelectors: string[]; probeIntervalMs: number };
 }
@@ -26,7 +43,10 @@ export const DEFAULT_CONFIG: BootConfig = {
   schemaVersion: 1,
   enabled: true,
   safeMode: false,
+  language: "zh-CN",
+  entryMode: "auto",
   showSettingsEntry: true,
+  faviconSync: false,
   timing: { fallbackMs: 4000, hardLimitMs: 8000, minShowMs: 600, fadeOutMs: 320 },
   playlist: [],
   loop: "list",
@@ -68,7 +88,32 @@ export function validateConfig(input: unknown): ValidateResult {
   if (input.schemaVersion !== undefined && input.schemaVersion !== 1) errors.push("schemaVersion:unsupported");
   bool("enabled", input.enabled, (b) => (cfg.enabled = b));
   bool("safeMode", input.safeMode, (b) => (cfg.safeMode = b));
-  bool("showSettingsEntry", input.showSettingsEntry, (b) => (cfg.showSettingsEntry = b));
+  if (input.language !== undefined) {
+    if (input.language === "zh-CN" || input.language === "en") cfg.language = input.language;
+    else errors.push("language:invalid");
+  }
+  bool("faviconSync", input.faviconSync, (b) => (cfg.faviconSync = b));
+  // entryMode 与 showSettingsEntry 同步兼容：
+  // - 只给 entryMode：showSettingsEntry 由它派生（never→false，其余→true）；
+  // - 只给旧字段 showSettingsEntry：entryMode 派生为 always/never；
+  // - 两者都给：entryMode 为准并回写 showSettingsEntry；都不给：auto/true。
+  let entryModeGiven = false;
+  if (input.entryMode !== undefined) {
+    if (input.entryMode === "auto" || input.entryMode === "always" || input.entryMode === "never") {
+      cfg.entryMode = input.entryMode;
+      entryModeGiven = true;
+    } else errors.push("entryMode:invalid");
+  }
+  if (entryModeGiven) {
+    cfg.showSettingsEntry = cfg.entryMode !== "never";
+    if (input.showSettingsEntry !== undefined && typeof input.showSettingsEntry !== "boolean")
+      errors.push("showSettingsEntry:not-boolean");
+  } else if (input.showSettingsEntry !== undefined) {
+    if (typeof input.showSettingsEntry === "boolean") {
+      cfg.showSettingsEntry = input.showSettingsEntry;
+      cfg.entryMode = input.showSettingsEntry ? "always" : "never";
+    } else errors.push("showSettingsEntry:not-boolean");
+  }
 
   if (input.timing !== undefined) {
     if (!isObj(input.timing)) errors.push("timing:not-object");
@@ -128,8 +173,16 @@ export function validateConfig(input: unknown): ValidateResult {
     if (!isObj(input.text)) errors.push("text:not-object");
     else {
       str("text.content", input.text.content, 200, (s) => (cfg.text.content = s));
-      str("text.position", input.text.position, 32, (s) => (cfg.text.position = s));
-      str("text.align", input.text.align, 16, (s) => (cfg.text.align = s));
+      if (input.text.position !== undefined) {
+        if ((TEXT_POSITIONS as readonly string[]).includes(input.text.position as string))
+          cfg.text.position = input.text.position as TextPosition;
+        else errors.push("text.position:invalid");
+      }
+      if (input.text.align !== undefined) {
+        if ((TEXT_ALIGNS as readonly string[]).includes(input.text.align as string))
+          cfg.text.align = input.text.align as TextAlign;
+        else errors.push("text.align:invalid");
+      }
       num("text.fontSize", input.text.fontSize, 10, 48, (n) => (cfg.text.fontSize = n));
       num("text.opacity", input.text.opacity, 0, 1, (n) => (cfg.text.opacity = n));
     }
@@ -150,18 +203,29 @@ export function validateConfig(input: unknown): ValidateResult {
   return { ok: errors.length === 0, config: cfg, errors };
 }
 
-/** 网络直链仅 https 且拒绝内网/loopback（防 SSRF 式探测）；P0 仅校验，播放留 P1。 */
+/** 网络直链仅 https 且拒绝内网/loopback（防 SSRF 式探测）；缓存路由重定向逐跳复用本校验。 */
 export function isAllowedNetworkRef(ref: string): boolean {
   try {
     const u = new URL(ref);
     if (u.protocol !== "https:") return false;
-    const host = u.hostname.toLowerCase();
-    if (host === "localhost" || host.endsWith(".local") || host === "::1") return false;
+    if (u.username || u.password) return false; // 不携带凭据的直链
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) return false;
+    if (host.includes(":")) {
+      // IPv6 字面量：拒 loopback/未指定/链路本地/唯一本地/组播
+      if (host === "::1" || host === "::") return false;
+      const head = host.split(":")[0];
+      const first = parseInt(head || "0", 16);
+      if ((first & 0xffc0) === 0xfe80 || (first & 0xfe00) === 0xfc00 || (first & 0xff00) === 0xff00) return false;
+      return true;
+    }
     const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
     if (m) {
       const [a, b] = [Number(m[1]), Number(m[2])];
-      if (a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) ||
-          (a === 192 && b === 168) || (a === 169 && b === 254)) return false;
+      if (a === 10 || a === 127 || a === 0 || a >= 224 ||
+          (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+          (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127) ||
+          (a === 198 && (b === 18 || b === 19)) || (a === 192 && b === 0)) return false;
     }
     return true;
   } catch { return false; }

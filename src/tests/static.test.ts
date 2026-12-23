@@ -22,9 +22,20 @@ test("无广告/营销/统计上报/强制联网：源码无外链请求与上�
   for (const f of fetches) assert.ok(f.startsWith("/bootscreen/"), `非本地 fetch: ${f}`);
 });
 
-test("版本与插件声明一致：package/cordis 均为 dsh-bootscreen v0.1.0", () => {
+test("版本与插件声明一致：package/cordis 均为 dsh-bootscreen v0.2.0", () => {
   const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
-  assert.equal(pkg.name, "dsh-bootscreen"); assert.equal(pkg.version, "0.1.0");
+  assert.equal(pkg.name, "dsh-bootscreen"); assert.equal(pkg.version, "0.2.0");
   const patch = readFileSync(path.join(root, "cordis.patch.yml"), "utf8");
   assert.ok(patch.includes("id: dsh-bootscreen") && patch.includes("name: dsh-bootscreen"));
+});
+
+test("host 新路由与能力落点：diagnostics/cache/Range/audio，无 AUDIO_P1 死路径", () => {
+  const host = sources(path.join(root, "src/host"));
+  for (const marker of ["/bootscreen/diagnostics", "/bootscreen/cache", "Accept-Ranges",
+    "Content-Range", "SAFE_MODE", "NETWORK_FETCH_FAILED"]) {
+    assert.ok(host.includes(marker), `host 应含 ${marker}`);
+  }
+  assert.ok(!host.includes("AUDIO_P1"), "audio 已放行，不应保留 AUDIO_P1 拒绝");
+  // 网络拉取只允许变量目标（逐跳 https/内网校验），不允许写死外链 fetch
+  assert.ok(!/fetch\(\s*["'`]https?:/.test(host), "host 不应写死外链 fetch");
 });
