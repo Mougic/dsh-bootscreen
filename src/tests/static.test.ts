@@ -22,9 +22,9 @@ test("无广告/营销/统计上报/强制联网：源码无外链请求与上�
   for (const f of fetches) assert.ok(f.startsWith("/bootscreen/"), `非本地 fetch: ${f}`);
 });
 
-test("版本与插件声明一致：package/cordis 均为 dsh-bootscreen v0.2.0", () => {
+test("版本与插件声明一致：package/cordis 均为 dsh-bootscreen v0.2.1", () => {
   const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
-  assert.equal(pkg.name, "dsh-bootscreen"); assert.equal(pkg.version, "0.2.0");
+  assert.equal(pkg.name, "dsh-bootscreen"); assert.equal(pkg.version, "0.2.1");
   const patch = readFileSync(path.join(root, "cordis.patch.yml"), "utf8");
   assert.ok(patch.includes("id: dsh-bootscreen") && patch.includes("name: dsh-bootscreen"));
 });

@@ -29,7 +29,7 @@ The client mounts only once the host page `document.body` exists, so BootScreen 
 ## Install
 
 ```bash
-dsh plugin --profile web add dsh-bootscreen@github:Mougic/dsh-bootscreen#v0.2.0
+dsh plugin --profile web add dsh-bootscreen@github:Mougic/dsh-bootscreen#v0.2.1
 ```
 
 Use the tagged spec for updates too, then fully restart DSH.
@@ -60,7 +60,7 @@ Repeated circuit-breaks (≥2 of the last 3 launches; backgrounding does not cou
 
 - **v0.1.0** P0 lifeline.
 - **v0.1.1** (shipped inside v0.2.0) nine real-device prevention fixes.
-- **v0.2.0 (this release)** official-Settings entry with fallback, canopy icon, desktop icon pack, full settings, text layout, asset management, network playlist + cache, BGM, diagnostics, zh/en, README images.
+- **v0.2.1 (this release; same content as v0.2.0, version aligned to the release tag)** official-Settings entry with fallback, canopy icon, desktop icon pack, full settings, text layout, asset management, network playlist + cache, BGM, diagnostics, zh/en, README images.
 - **v0.3.0 P2**: CLI flags (after verification), host readiness event (after verification), themes, CI/Release.
 
 ## Development

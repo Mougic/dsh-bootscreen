@@ -29,7 +29,7 @@ DSH（DeepSeek Harness）启动过渡层插件。它不是开机广告：有严�
 ## 安装
 
 ```bash
-dsh plugin --profile web add dsh-bootscreen@github:Mougic/dsh-bootscreen#v0.2.0
+dsh plugin --profile web add dsh-bootscreen@github:Mougic/dsh-bootscreen#v0.2.1
 ```
 
 更新同样用带标签规格（裸 git URL 重装会因依赖规格未变化被安装器拒绝），更新后完全重启 DSH。
@@ -60,7 +60,7 @@ dsh plugin --profile web add dsh-bootscreen@github:Mougic/dsh-bootscreen#v0.2.0
 
 - **v0.1.0** P0 命门：状态机+熔断、就绪多信号+兜底+硬上限、默认静音、点击/Esc、本地素材、最小设置、导入导出、恢复默认、日志、env 安全参数。
 - **v0.1.1**（并入 v0.2.0 发布）真机预防 9 项：就绪可见性真判定、配置损坏可自救、原声单条开关、预览互斥、日志/观察者节流、后台不计熔断、素材 Range、入口避让、探活降噪。
-- **v0.2.0（本版）**：官方设置「天幕」子按钮+失败回退、星幕弧顶图标统一、桌面图标三件套、完整设置页、文字排版、素材管理、网络直链+缓存、背景音乐、诊断页、中英双语、README 配图。
+- **v0.2.1（本版，与 v0.2.0 同内容，仅版本号对齐发布标签）**：官方设置「天幕」子按钮+失败回退、星幕弧顶图标统一、桌面图标三件套、完整设置页、文字排版、素材管理、网络直链+缓存、背景音乐、诊断页、中英双语、README 配图。
 - **v0.3.0 P2**：命令行参数（CLI 容忍度证实后）、宿主就绪事件（证实后）。
 
 ## 开发
