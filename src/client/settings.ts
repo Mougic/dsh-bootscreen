@@ -2,9 +2,10 @@
 // 自定义 Toggle / 自定义下拉（禁原生 select/checkbox）、设置搜索过滤行、Esc/点遮罩关闭、
 // 深色跟随 prefers-color-scheme、中英双语按 cfg.language。预览时收起 sheet、结束恢复。
 import {
-  defaultConfig, deriveLegacyFromElements, exportConfig, isAllowedNetworkRef,
-  makeMediaElement, makeTextElement, textPositionToXY, validateConfig,
-  type BootConfig, type BootElement, type PlaylistItem,
+  allElements, defaultConfig, deriveLegacyFromElements, exportConfig, isAllowedNetworkRef,
+  makeMediaElement, makeScene, makeTextElement, textPositionToXY, validateConfig,
+  MAX_SCENES, MAX_TOTAL_ELEMENTS,
+  type BootConfig, type BootElement, type BootScene, type PlaylistItem,
 } from "../core/config.ts";
 import { renderElements, type ElementsHandle } from "./overlay.ts";
 import { buildIco, buildIcns, buildWindowsIconScript, buildWindowsIconRestoreScript } from "../core/icon-pack.ts";
@@ -144,6 +145,9 @@ export function sanitizeDiagnostics(diag: unknown, extra: Record<string, unknown
     safetyMode: pick("safetyMode", "mode"),
     configInvalid: pick("invalid", "configInvalid"),
     cacheBytes: typeof cacheBytes === "number" ? cacheBytes : undefined,
+    firstFrameMs: typeof src.firstFrameMs === "number" ? Math.round(src.firstFrameMs) : undefined,
+    immediately: typeof src.immediately === "boolean" ? src.immediately : undefined,
+    sceneCount: typeof src.sceneCount === "number" ? src.sceneCount : undefined,
     logTail,
     ...extra,
   };
@@ -189,7 +193,7 @@ h2{font-size:20px;margin:0;font-weight:600}
 .toggle[aria-checked="true"]::after{transform:translateX(20px)}
 .toggle:focus-visible,button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 .dd{position:relative;flex:none}
-.dd-btn{border:1px solid var(--border);border-radius:9px;padding:7px 26px 7px 10px;font-size:14px;
+.dd-btn{border:1px solid var(--border);border-radius:9px;padding:7px 26px 7px 10px;font-size:14px;min-height:44px;
   background:var(--input);color:var(--text);cursor:pointer;max-width:250px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;position:relative}
 .dd-btn::after{content:"⌄";position:absolute;right:8px;top:50%;transform:translateY(-55%);color:var(--muted)}
 .dd-pop{position:absolute;right:0;top:calc(100% + 6px);z-index:30;min-width:200px;background:var(--card);
@@ -203,12 +207,13 @@ input[type=number],input[type=text],input[type=url]{border:1px solid var(--borde
 input[type=number]{width:110px}input[type=text]{width:210px}input[type=url]{flex:1;min-width:0}
 input:focus{outline:2px solid var(--blue);outline-offset:-1px}
 .slider{display:flex;align-items:center;gap:8px;flex:none}
-.slider input[type=range]{width:130px;accent-color:var(--blue)}
-.slider .val{font-size:13px;color:var(--muted);min-width:38px;text-align:right}
-button.btn{border:0;border-radius:10px;padding:8px 14px;font-size:14px;background:var(--fill);color:var(--text);cursor:pointer;min-height:36px}
+.slider input[type=range]{width:130px;accent-color:var(--blue);height:44px;cursor:pointer}
+.slider .val{font-size:13px;color:var(--blue);min-width:64px;min-height:44px;text-align:right;border:0;background:none;cursor:pointer;padding:0 2px;font-variant-numeric:tabular-nums}
+.slider .precise{width:76px;min-height:44px}
+button.btn{border:0;border-radius:10px;padding:8px 14px;font-size:14px;background:var(--fill);color:var(--text);cursor:pointer;min-height:44px}
 button.btn.primary{background:var(--blue);color:#fff}
 button.btn.danger{color:var(--red)}
-button.btn.small{padding:5px 9px;font-size:13px;min-height:30px}
+button.btn.small{padding:5px 9px;font-size:13px;min-height:44px}
 button.btn:disabled{opacity:.4;cursor:default}
 button.btn:active:not(:disabled),.toggle:active,.dd-btn:active,.dd-opt:active{transform:scale(.96);filter:brightness(.94)}
 button.btn{transition:transform .08s ease-out,filter .08s ease-out,opacity .15s}
@@ -227,7 +232,7 @@ button.btn.busy::before{content:"";display:inline-block;width:12px;height:12px;m
 .customprev{width:64px;height:64px;border-radius:14px;object-fit:cover;background:var(--fill)}
 .bar{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;position:sticky;bottom:0;background:var(--bg);padding:10px 0 4px}
 .msg{font-size:12px;color:var(--muted);min-height:16px;margin-top:6px}
-.item{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--line);font-size:13px}
+.item{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 0;border-bottom:1px solid var(--line);font-size:13px}
 .item:last-child{border-bottom:0}
 .thumb{width:56px;height:36px;border-radius:8px;object-fit:cover;background:var(--fill);flex:none}
 .item .meta{flex:1;min-width:0}
@@ -270,7 +275,30 @@ pre.log{background:var(--input);border:1px solid var(--line);border-radius:10px;
 .elrow:last-child{border-bottom:0}
 .elrow.selected{background:var(--fill);border-radius:10px;padding-left:8px;padding-right:8px}
 .elrow .elmeta{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-input[type=color]{width:52px;height:34px;border:1px solid var(--border);border-radius:9px;background:var(--input);padding:2px;cursor:pointer}
+.badge{font-size:12px;font-weight:600;color:var(--blue);background:rgba(0,113,227,.12);border-radius:999px;padding:3px 9px}
+.statusdot{width:10px;height:10px;border-radius:50%;background:var(--green);flex:none}
+.statusdot.safe{background:#ff9500}.statusdot.off{background:#8e8e93}.statusdot.bad{background:var(--red)}
+.scenebar{display:flex;gap:8px;align-items:center;overflow-x:auto;padding:2px 0 8px;scrollbar-width:none}
+.scenechip{display:flex;align-items:center;gap:2px;flex:none;border:1px solid var(--border);background:var(--card);
+  border-radius:999px;padding:2px 4px 2px 12px;min-height:44px;color:var(--text);font-size:13px}
+.scenechip.selected{border-color:var(--blue);color:var(--blue);font-weight:600;box-shadow:0 0 0 1px var(--blue) inset}
+.scenechip .chipname{border:0;background:none;color:inherit;font-size:13px;cursor:pointer;min-height:44px;padding:0 4px;font-weight:inherit}
+.scenechip .chipbtn{border:0;background:none;color:var(--muted);cursor:pointer;min-width:36px;min-height:44px;font-size:14px;padding:0 2px}
+.scenechip .chipbtn:disabled{opacity:.3;cursor:default}
+.scenechip input{width:90px;min-height:36px}
+.addscene{flex:none;border:1px dashed var(--border);background:none;color:var(--blue);border-radius:999px;
+  min-height:44px;padding:0 14px;cursor:pointer;font-size:13px}
+.ninegrid{display:grid;grid-template-columns:repeat(3,44px);gap:6px;flex:none}
+.ninegrid button{width:44px;height:44px;border-radius:10px;border:1px solid var(--border);background:var(--input);
+  cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}
+.ninegrid button i{width:8px;height:8px;border-radius:50%;background:var(--muted);display:block}
+.ninegrid button.active{border-color:var(--blue);background:rgba(0,113,227,.12)}
+.ninegrid button.active i{background:var(--blue)}
+.caticon{width:32px;height:32px;border-radius:8px;flex:none;display:flex;align-items:center;justify-content:center;color:#fff}
+.caticon svg{width:19px;height:19px}
+.guide{white-space:pre-wrap;font-size:13px;line-height:1.7;padding:10px 2px}
+.previewhead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+input[type=color]{width:52px;height:44px;border:1px solid var(--border);border-radius:9px;background:var(--input);padding:2px;cursor:pointer}
 `;
 
 export function openSettings(
@@ -280,8 +308,11 @@ export function openSettings(
 ): () => void {
   // 打开即归一化：旧配置（v1）自动迁移为元素模型，预览与编辑都以 elements 为准
   let cfg: BootConfig = validateConfig(JSON.parse(JSON.stringify(cfgIn))).config;
-  let view = "home"; // 类目钻入导航：home=类目列表，其余为类目 id
-  let selectedElementId: string | null = cfg.elements[0]?.id ?? null;
+  let view = "home"; // 一级模块按钮→二级设置：home=模块列表，其余为模块 id
+  let sceneIndex = 0; // 当前编辑画面；画布与二级设置只作用于该画面
+  const scene = (): BootScene => cfg.scenes[Math.min(sceneIndex, cfg.scenes.length - 1)];
+  const els = (): BootElement[] => scene().elements;
+  let selectedElementId: string | null = els()[0]?.id ?? null;
   let previewHandle: ElementsHandle | null = null;
   let invalid = !!opts.invalid;
   let diag: unknown = null;
@@ -395,29 +426,78 @@ export function openSettings(
     return wrap;
   };
 
-  const makeNumber = (get: () => number, set: (v: number) => void, min: number, max: number, step = 100) => {
-    const input = el("input");
-    input.type = "number";
-    input.min = String(min); input.max = String(max); input.step = String(step);
-    input.value = String(get());
-    input.addEventListener("change", () => {
-      const v = Number(input.value);
-      if (Number.isFinite(v)) set(Math.min(max, Math.max(min, v)));
-      input.value = String(get());
-    });
-    return input;
-  };
-
-  const makeSlider = (get: () => number, set: (v: number) => void, min: number, max: number, step: number, fmt: (v: number) => string) => {
+  /* 滑杆全覆盖：右侧取值+单位，点按取值输入精确值（唯一裸数字入口）。
+     preciseMax 允许精确输入超出滑杆行程（如裁剪终点滑杆 0–600s、精确可到 3600s）。 */
+  const makeSlider = (get: () => number, set: (v: number) => void, min: number, max: number, step: number,
+    fmt: (v: number) => string, preciseMax = max) => {
     const wrap = el("div", "slider");
     const input = el("input");
     input.type = "range";
     input.min = String(min); input.max = String(max); input.step = String(step);
-    input.value = String(get());
-    const val = el("span", "val", fmt(get()));
+    input.value = String(Math.min(max, Math.max(min, get())));
+    input.setAttribute("aria-label", fmt(get()));
+    const val = el("button", "val", fmt(get()));
+    val.type = "button";
+    val.title = L("preciseValue");
+    val.setAttribute("aria-label", L("preciseValue"));
     input.addEventListener("input", () => { set(Number(input.value)); val.textContent = fmt(get()); });
+    val.addEventListener("click", () => {
+      const precise = el("input", "precise");
+      precise.type = "number";
+      precise.min = String(min); precise.max = String(preciseMax); precise.step = String(step);
+      precise.value = String(get());
+      precise.setAttribute("aria-label", L("preciseValue"));
+      val.replaceWith(precise);
+      precise.focus(); precise.select();
+      let done = false;
+      const commit = () => {
+        if (done) return; done = true;
+        const v = Number(precise.value);
+        if (Number.isFinite(v)) set(Math.min(preciseMax, Math.max(min, v)));
+        input.value = String(Math.min(max, Math.max(min, get())));
+        val.textContent = fmt(get());
+        precise.replaceWith(val);
+      };
+      precise.addEventListener("change", commit);
+      precise.addEventListener("blur", commit);
+      precise.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") commit();
+        if (e.key === "Escape") { e.stopPropagation(); done = true; precise.replaceWith(val); }
+      });
+    });
     wrap.append(input, val);
     return wrap;
+  };
+
+  /* 文字位置九宫格选择器（3×3，触控 44px） */
+  const NINE_POSITIONS = [
+    "top-left", "top-center", "top-right",
+    "middle-left", "center", "middle-right",
+    "bottom-left", "bottom-center", "bottom-right",
+  ] as const;
+  const makeNineGrid = (getXY: () => { x: number; y: number }, setPos: (pos: string) => void, label: string) => {
+    const grid = el("div", "ninegrid");
+    grid.setAttribute("role", "radiogroup");
+    grid.setAttribute("aria-label", label);
+    const { x, y } = getXY();
+    let best = "bottom-center"; let bestD = Infinity;
+    for (const pos of NINE_POSITIONS) {
+      const xy = textPositionToXY(pos);
+      const d = (xy.x - x) ** 2 + (xy.y - y) ** 2;
+      if (d < bestD) { bestD = d; best = pos; }
+    }
+    for (const pos of NINE_POSITIONS) {
+      const b = el("button", pos === best ? "active" : "");
+      b.type = "button";
+      b.dataset.position = pos;
+      b.setAttribute("role", "radio");
+      b.setAttribute("aria-checked", String(pos === best));
+      b.title = pos;
+      b.appendChild(el("i"));
+      b.addEventListener("click", () => setPos(pos));
+      grid.appendChild(b);
+    }
+    return grid;
   };
 
   const makeButton = (text: string, cls: string, onClick: () => void | Promise<void>) => {
@@ -483,35 +563,41 @@ export function openSettings(
     toastTimer = setTimeout(() => { if (toastEl) toastEl.className = "toast"; }, 2800);
   };
   const collect = (): BootConfig => {
-    deriveLegacyFromElements(cfg); // elements 为权威，兼容字段派生回写
+    deriveLegacyFromElements(cfg); // scenes 为权威，兼容字段由第一画面派生回写
     cfg.showSettingsEntry = cfg.entryMode !== "never";
     const v = validateConfig(JSON.parse(JSON.stringify(cfg)));
     return v.ok ? v.config : JSON.parse(JSON.stringify(cfg));
   };
   /* 实时预览：设置改动即反映到顶部预览画布（与启动层共用 renderElements） */
   const refreshPreview = () => {
-    try { previewHandle?.update(cfg); } catch { /* 预览失败不影响设置 */ }
+    try { previewHandle?.update(cfg, els()); } catch { /* 预览失败不影响设置 */ }
   };
-  const textEl = (): BootElement => {
-    let el = cfg.elements.find((e) => e.kind === "text");
-    if (!el) { el = makeTextElement(); cfg.elements.push(el); }
-    return el;
-  };
-  const syncTextToElement = () => {
-    const el = textEl();
-    const xy = textPositionToXY(cfg.text.position);
-    el.content = cfg.text.content; el.x = xy.x; el.y = xy.y;
-    el.fontSize = cfg.text.fontSize; el.opacity = cfg.text.opacity; el.align = cfg.text.align;
+  /* 兼容视图（playlist/bgm）按当前画面刷新：二级设置只作用于选中画面 */
+  const refreshLegacyViews = () => {
+    cfg.playlist = els()
+      .filter((e) => e.playback === "sequence" && e.kind !== "text" && e.kind !== "audio" && e.ref)
+      .map((e) => ({
+        id: e.id.replace(/^el-/, "") || e.id,
+        kind: e.kind === "video" ? "video" as const : "image" as const,
+        source: e.source ?? "local", ref: e.ref as string,
+        durationMs: e.durationMs ?? 4000,
+        muted: !(e.kind === "video" && e.soundEnabled),
+        animated: e.kind === "animated",
+      }));
+    const bgm = els().find((e) => e.kind === "audio");
+    cfg.audio.bgm = bgm && bgm.ref
+      ? { enabled: bgm.soundEnabled, ref: bgm.ref, volume: bgm.volume }
+      : { enabled: false, ref: null, volume: 0 };
   };
   const syncBgmToElement = () => {
-    const idx = cfg.elements.findIndex((e) => e.kind === "audio");
-    if (!cfg.audio.bgm.ref) { if (idx >= 0) cfg.elements.splice(idx, 1); return; }
+    const idx = els().findIndex((e) => e.kind === "audio");
+    if (!cfg.audio.bgm.ref) { if (idx >= 0) els().splice(idx, 1); return; }
     const ref = cfg.audio.bgm.ref;
     const source = /^https:\/\//i.test(ref) ? "network" as const : "local" as const;
     if (idx >= 0) {
-      Object.assign(cfg.elements[idx], { source, ref, soundEnabled: cfg.audio.bgm.enabled, volume: cfg.audio.bgm.volume });
+      Object.assign(els()[idx], { source, ref, soundEnabled: cfg.audio.bgm.enabled, volume: cfg.audio.bgm.volume });
     } else {
-      cfg.elements.push(makeMediaElement("audio", source, ref, {
+      els().push(makeMediaElement("audio", source, ref, {
         id: "el-bgm", x: 92, y: 8, w: 12, h: 8,
         soundEnabled: cfg.audio.bgm.enabled, volume: cfg.audio.bgm.volume,
       }));
@@ -520,8 +606,8 @@ export function openSettings(
   const syncPlaylistToElements = () => {
     const seq: BootElement[] = cfg.playlist.map((item) => {
       const kind = item.kind === "video" ? "video" as const : item.animated ? "animated" as const : "image" as const;
-      const found = cfg.elements.find((e) => e.id === `el-${item.id}`) ??
-        cfg.elements.find((e) => e.playback === "sequence" && e.ref === item.ref && e.kind === kind);
+      const found = els().find((e) => e.id === `el-${item.id}`) ??
+        els().find((e) => e.playback === "sequence" && e.ref === item.ref && e.kind === kind);
       if (found) {
         Object.assign(found, {
           kind, source: item.source, ref: item.ref, durationMs: item.durationMs,
@@ -534,9 +620,9 @@ export function openSettings(
         soundEnabled: item.kind === "video" ? !item.muted : false,
       });
     });
-    const rest = cfg.elements.filter((e) => !seq.includes(e) &&
+    const rest = els().filter((e) => !seq.includes(e) &&
       !(e.playback === "sequence" && e.kind !== "text" && e.kind !== "audio"));
-    cfg.elements = [...seq, ...rest];
+    scene().elements = [...seq, ...rest];
   };
   const kindLabel = (kind: BootElement["kind"]) => L(
     kind === "text" ? "elText" : kind === "image" ? "elImage" : kind === "animated" ? "elAnimated"
@@ -638,9 +724,86 @@ export function openSettings(
       (v) => { cfg.entryMode = v ? "always" : "never"; cfg.showSettingsEntry = v; },
       L("entryMode")), "entryHint"),
     row("faviconSync", makeToggle("faviconSync", () => cfg.faviconSync, (v) => (cfg.faviconSync = v), L("faviconSync")), "faviconSyncHint"),
+    row("probeInterval", makeSlider(() => cfg.readiness.probeIntervalMs,
+      (v) => (cfg.readiness.probeIntervalMs = Math.round(v)), 100, 5000, 50, (v) => `${Math.round(v)}ms`), "probeIntervalHint"),
   ], "general");
 
   const playbackGroup = () => {
+    const sc = scene();
+    const ms = (v: number) => `${Math.round(v)}ms`;
+    return group("groupPlayback", [
+      row("scenePlayMode", makeDropdown(
+        [
+          { value: "loop", label: L("sceneLoop") },
+          { value: "single", label: L("sceneSingle") },
+          { value: "once", label: L("sceneOnce") },
+        ],
+        () => cfg.scenePlayMode,
+        (v) => (cfg.scenePlayMode = v as BootConfig["scenePlayMode"]),
+        L("scenePlayMode"),
+      )),
+      row("sceneDuration", makeSlider(() => sc.durationMs, (v) => (sc.durationMs = Math.round(v)),
+        500, 60000, 100, (v) => `${(v / 1000).toFixed(1)}s`)),
+      row("enterAnim", makeDropdown(
+        [
+          { value: "none", label: L("animNone") },
+          { value: "fade", label: L("animFade") },
+          { value: "slide-up", label: L("animSlideUp") },
+          { value: "zoom", label: L("animZoom") },
+          { value: "blur", label: L("animBlur") },
+        ],
+        () => sc.enterAnim,
+        (v) => (sc.enterAnim = v as BootScene["enterAnim"]),
+        L("enterAnim"),
+      ), "animHint"),
+      row("enterMs", makeSlider(() => sc.enterMs, (v) => (sc.enterMs = Math.round(v)), 0, 1000, 10, ms)),
+      row("exitAnim", makeDropdown(
+        [
+          { value: "none", label: L("animNone") },
+          { value: "fade", label: L("animFadeOut") },
+          { value: "slide-down", label: L("animSlideDown") },
+          { value: "zoom", label: L("animZoom") },
+        ],
+        () => sc.exitAnim,
+        (v) => (sc.exitAnim = v as BootScene["exitAnim"]),
+        L("exitAnim"),
+      )),
+      row("exitMs", makeSlider(() => sc.exitMs, (v) => (sc.exitMs = Math.round(v)), 0, 1000, 10, ms)),
+      row("fallbackMs", makeSlider(() => cfg.timing.fallbackMs, (v) => (cfg.timing.fallbackMs = Math.round(v)), 1000, 15000, 100, ms)),
+      row("hardLimitMs", makeSlider(() => cfg.timing.hardLimitMs, (v) => (cfg.timing.hardLimitMs = Math.round(v)), 2000, 30000, 100, ms)),
+      row("minShowMs", makeSlider(() => cfg.timing.minShowMs, (v) => (cfg.timing.minShowMs = Math.round(v)), 0, 5000, 100, ms)),
+      row("fadeOutMs", makeSlider(() => cfg.timing.fadeOutMs, (v) => (cfg.timing.fadeOutMs = Math.round(v)), 250, 400, 10, ms)),
+      row("loop", makeDropdown(
+        [
+          { value: "list", label: L("loopList") },
+          { value: "single", label: L("loopSingle") },
+          { value: "once", label: L("loopOnce") },
+        ],
+        () => cfg.loop,
+        (v) => (cfg.loop = v as BootConfig["loop"]),
+        L("loop"),
+      )),
+      row("mediaFit", makeDropdown(
+        [
+          { value: "cover", label: L("fitCover") },
+          { value: "contain", label: L("fitContain") },
+          { value: "blur", label: L("fitBlur") },
+        ],
+        () => cfg.display.fit,
+        (v) => {
+          cfg.display.fit = v as BootConfig["display"]["fit"];
+          els().forEach((e) => { if (e.kind !== "text" && e.kind !== "audio") e.fit = cfg.display.fit; });
+          refreshPreview();
+        },
+        L("mediaFit"),
+      ), "mediaFitHint"),
+      row("progressLine", makeToggle("progressLine", () => cfg.display.progressLine,
+        (v) => (cfg.display.progressLine = v), L("progressLine")), "progressLineHint"),
+    ], "playback");
+  };
+
+  const soundGroup = () => {
+    refreshLegacyViews();
     const bgmFile = el("input");
     bgmFile.type = "file";
     bgmFile.accept = "audio/*";
@@ -659,7 +822,7 @@ export function openSettings(
       msg(L("bgmUploaded"), "ok");
     });
     const bgmCtl = el("span");
-    bgmCtl.style.cssText = "display:flex;gap:8px;align-items:center";
+    bgmCtl.style.cssText = "display:flex;gap:8px;align-items:center;flex-wrap:wrap";
     const bgmState = el("span", "", cfg.audio.bgm.ref ? L("bgmSet") : L("bgmNone"));
     bgmState.style.cssText = "color:var(--muted);font-size:12px";
     bgmCtl.append(
@@ -668,75 +831,13 @@ export function openSettings(
       ...(cfg.audio.bgm.ref ? [makeButton(L("bgmClear"), "small danger", () => { cfg.audio.bgm.ref = null; cfg.audio.bgm.enabled = false; syncBgmToElement(); render(); msg(L("bgmNone"), "ok"); })] : []),
       bgmFile,
     );
-    const textInput = el("input");
-    textInput.type = "text";
-    textInput.maxLength = 200;
-    textInput.value = cfg.text.content;
-    textInput.addEventListener("input", () => { cfg.text.content = textInput.value; syncTextToElement(); refreshPreview(); });
-    return group("groupPlayback", [
-      row("fallbackMs", makeNumber(() => cfg.timing.fallbackMs, (v) => (cfg.timing.fallbackMs = Math.round(v)), 1000, 15000, 500)),
-      row("hardLimitMs", makeNumber(() => cfg.timing.hardLimitMs, (v) => (cfg.timing.hardLimitMs = Math.round(v)), 2000, 30000, 500)),
-      row("minShowMs", makeNumber(() => cfg.timing.minShowMs, (v) => (cfg.timing.minShowMs = Math.round(v)), 0, 5000, 100)),
-      row("fadeOutMs", makeNumber(() => cfg.timing.fadeOutMs, (v) => (cfg.timing.fadeOutMs = Math.round(v)), 250, 400, 10)),
-      row("loop", makeDropdown(
-        [
-          { value: "list", label: L("loopList") },
-          { value: "single", label: L("loopSingle") },
-          { value: "once", label: L("loopOnce") },
-        ],
-        () => cfg.loop,
-        (v) => (cfg.loop = v as BootConfig["loop"]),
-        L("loop"),
-      )),
-      row("textContent", textInput, "textVarsHint"),
-      row("textPosition", makeDropdown(
-        [
-          { value: "bottom-center", label: L("posBottomCenter") },
-          { value: "top-center", label: L("posTopCenter") },
-          { value: "center", label: L("posCenter") },
-          { value: "top-left", label: L("posTopLeft") },
-          { value: "top-right", label: L("posTopRight") },
-          { value: "bottom-left", label: L("posBottomLeft") },
-          { value: "bottom-right", label: L("posBottomRight") },
-        ],
-        () => cfg.text.position,
-        (v) => { cfg.text.position = v as BootConfig["text"]["position"]; syncTextToElement(); refreshPreview(); },
-        L("textPosition"),
-      )),
-      row("textFontSize", makeSlider(() => cfg.text.fontSize, (v) => { cfg.text.fontSize = v; syncTextToElement(); refreshPreview(); }, 10, 48, 1, (v) => `${Math.round(v)}px`)),
-      row("textOpacity", makeSlider(() => cfg.text.opacity, (v) => { cfg.text.opacity = v; syncTextToElement(); refreshPreview(); }, 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
-      row("textAlign", makeDropdown(
-        [
-          { value: "left", label: L("alignLeft") },
-          { value: "center", label: L("alignCenter") },
-          { value: "right", label: L("alignRight") },
-        ],
-        () => cfg.text.align,
-        (v) => { cfg.text.align = v as BootConfig["text"]["align"]; syncTextToElement(); refreshPreview(); },
-        L("textAlign"),
-      )),
-      row("mediaFit", makeDropdown(
-        [
-          { value: "cover", label: L("fitCover") },
-          { value: "contain", label: L("fitContain") },
-          { value: "blur", label: L("fitBlur") },
-        ],
-        () => cfg.display.fit,
-        (v) => {
-          cfg.display.fit = v as BootConfig["display"]["fit"];
-          cfg.elements.forEach((e) => { if (e.kind !== "text" && e.kind !== "audio") e.fit = cfg.display.fit; });
-          refreshPreview();
-        },
-        L("mediaFit"),
-      ), "mediaFitHint"),
-      row("progressLine", makeToggle("progressLine", () => cfg.display.progressLine,
-        (v) => (cfg.display.progressLine = v), L("progressLine")), "progressLineHint"),
+    return group("groupSound", [
       row("videoSound", makeToggle("videoSound", () => cfg.audio.videoSound, (v) => (cfg.audio.videoSound = v), L("videoSound")), "audioGateHint"),
-      row("volume", makeSlider(() => cfg.audio.volume, (v) => (cfg.audio.volume = v), 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
+      row("volume", makeSlider(() => cfg.audio.volume, (v) => (cfg.audio.volume = v), 0, 1, 0.01, (v) => `${Math.round(v * 100)}%`)),
       row("bgmEnabled", makeToggle("bgmEnabled", () => cfg.audio.bgm.enabled, (v) => { cfg.audio.bgm.enabled = v; syncBgmToElement(); refreshPreview(); }, L("bgmEnabled"))),
-      row("bgmVolume", makeSlider(() => cfg.audio.bgm.volume, (v) => { cfg.audio.bgm.volume = v; syncBgmToElement(); refreshPreview(); }, 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
+      row("bgmVolume", makeSlider(() => cfg.audio.bgm.volume, (v) => { cfg.audio.bgm.volume = v; syncBgmToElement(); refreshPreview(); }, 0, 1, 0.01, (v) => `${Math.round(v * 100)}%`)),
       row("bgmUpload", bgmCtl),
-    ], "playback");
+    ], "sound");
   };
 
   const thumbUrl = (item: PlaylistItem) => item.source === "network"
@@ -744,6 +845,7 @@ export function openSettings(
     : `/bootscreen/asset?id=${encodeURIComponent(item.ref)}`;
 
   const assetsGroup = () => {
+    refreshLegacyViews(); // 素材列表=当前画面轮播组
     const file = el("input");
     file.type = "file";
     file.multiple = true;
@@ -814,17 +916,10 @@ export function openSettings(
         el("div", "name", displayRef),
         el("div", "kind", `${item.kind === "video" ? L("kindVideo") : item.animated ? L("kindAnimated") : L("kindImage")} · ${item.source === "network" ? L("network") : L("local")}`),
       );
-      const dur = el("input");
-      dur.type = "number";
-      dur.min = "0.5"; dur.max = "60"; dur.step = "0.5";
-      dur.value = String(item.durationMs / 1000);
+      const dur = makeSlider(() => item.durationMs / 1000,
+        (v) => { item.durationMs = Math.round(v * 1000); syncPlaylistToElements(); refreshPreview(); },
+        0.5, 60, 0.5, (v) => `${v.toFixed(1)}s`);
       dur.title = L("itemDuration");
-      dur.setAttribute("aria-label", L("itemDuration"));
-      dur.addEventListener("change", () => {
-        const s = Number(dur.value);
-        if (Number.isFinite(s)) { item.durationMs = Math.round(Math.min(60, Math.max(0.5, s)) * 1000); syncPlaylistToElements(); refreshPreview(); }
-        dur.value = String(item.durationMs / 1000);
-      });
       const soundWrap = el("span", "sound");
       if (item.kind === "video") {
         soundWrap.append(
@@ -925,7 +1020,7 @@ export function openSettings(
       makeButton(L("cleanupOrphans"), "small", async () => {
         const keepIds = [...new Set([
           ...cfg.playlist.filter((p) => p.source === "local").map((p) => p.ref),
-          ...cfg.elements.filter((e) => e.source === "local" && e.ref).map((e) => e.ref as string),
+          ...allElements(cfg).filter((e) => e.source === "local" && e.ref).map((e) => e.ref as string),
         ])];
         if (cfg.audio.bgm.ref && !/^https:\/\//i.test(cfg.audio.bgm.ref)) keepIds.push(cfg.audio.bgm.ref);
         const r: any = await api.cleanupOrphans(keepIds);
@@ -943,6 +1038,9 @@ export function openSettings(
         return c;
       })(), "dropHint"),
       row("networkUrl", netCtl),
+      row("cacheEnabled", makeToggle("cacheEnabled", () => cfg.cache.enabled, (v) => (cfg.cache.enabled = v), L("cacheEnabled"))),
+      row("cacheLimit", makeSlider(() => cfg.cache.maxBytes / 1024 / 1024,
+        (v) => (cfg.cache.maxBytes = Math.round(v) * 1024 * 1024), 0, 1024, 10, (v) => `${Math.round(v)}MB`)),
       row("cacheUsage", cacheCtl),
     ], "assets");
     const card = wrap.querySelector(".card") as HTMLElement;
@@ -956,7 +1054,7 @@ export function openSettings(
 
   /* ---------- 元素编辑（类目：元素） ---------- */
   const selectedEl = (): BootElement | null =>
-    cfg.elements.find((e) => e.id === selectedElementId) ?? cfg.elements[0] ?? null;
+    els().find((e) => e.id === selectedElementId) ?? els()[0] ?? null;
   const elChanged = () => { deriveLegacyFromElements(cfg); refreshPreview(); };
 
   const buildElementEditor = (box: HTMLElement) => {
@@ -976,7 +1074,7 @@ export function openSettings(
       row("elW", makeSlider(() => item.w, (v) => { item.w = Math.round(v); elChanged(); }, 2, 100, 1, (v) => `${Math.round(v)}%`)),
       row("elH", makeSlider(() => item.h, (v) => { item.h = Math.round(v); elChanged(); }, 2, 100, 1, (v) => `${Math.round(v)}%`)),
       row("elRotation", makeSlider(() => item.rotation, (v) => { item.rotation = Math.round(v); elChanged(); }, -180, 180, 1, (v) => `${Math.round(v)}°`)),
-      row("elOpacity", makeSlider(() => item.opacity, (v) => { item.opacity = v; elChanged(); }, 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
+      row("elOpacity", makeSlider(() => item.opacity, (v) => { item.opacity = v; elChanged(); }, 0, 1, 0.01, (v) => `${Math.round(v * 100)}%`)),
     ];
     if (item.kind === "text") {
       const contentInput = makeEl("input");
@@ -988,22 +1086,9 @@ export function openSettings(
       colorInput.addEventListener("input", () => { item.color = colorInput.value; elChanged(); });
       rows.push(
         row("textContent", contentInput, "textVarsHint"),
-        row("textPosition", makeDropdown(
-          [
-            { value: "bottom-center", label: L("posBottomCenter") },
-            { value: "top-center", label: L("posTopCenter") },
-            { value: "center", label: L("posCenter") },
-            { value: "top-left", label: L("posTopLeft") },
-            { value: "top-right", label: L("posTopRight") },
-            { value: "bottom-left", label: L("posBottomLeft") },
-            { value: "bottom-right", label: L("posBottomRight") },
-          ],
-          () => {
-            const pos = (["top-left", "top-center", "top-right", "center", "bottom-left", "bottom-center", "bottom-right"] as const)
-              .find((p) => { const xy = textPositionToXY(p); return xy.x === item.x && xy.y === item.y; });
-            return pos ?? "bottom-center";
-          },
-          (v) => { const xy = textPositionToXY(v); item.x = xy.x; item.y = xy.y; elChanged(); render(); },
+        row("textPosition", makeNineGrid(
+          () => ({ x: item.x, y: item.y }),
+          (pos) => { const xy = textPositionToXY(pos); item.x = xy.x; item.y = xy.y; elChanged(); render(); },
           L("textPosition"),
         )),
         row("elColor", colorInput),
@@ -1031,28 +1116,29 @@ export function openSettings(
         ), "mediaFitHint"));
       }
       if (item.kind === "image" || item.kind === "animated") {
-        rows.push(row("elDuration", makeNumber(
+        rows.push(row("elDuration", makeSlider(
           () => (item.durationMs ?? 4000) / 1000,
-          (v) => { item.durationMs = Math.round(v * 1000); elChanged(); }, 0.5, 60, 0.5)));
+          (v) => { item.durationMs = Math.round(v * 1000); elChanged(); },
+          0.5, 60, 0.5, (v) => `${v.toFixed(1)}s`)));
       }
       if (item.kind === "video" || item.kind === "audio") {
         rows.push(
-          row("trimStart", makeNumber(
+          row("trimStart", makeSlider(
             () => item.trimStartMs / 1000,
             (v) => {
               const start = Math.round(v * 1000);
               if (item.trimEndMs !== null && item.trimEndMs <= start) { msg(L("trimInvalid"), "err"); return; }
               item.trimStartMs = start; elChanged();
-            }, 0, 3600, 0.5), "trimHint"),
-          row("trimEnd", makeNumber(
+            }, 0, 600, 0.5, (v) => `${v.toFixed(1)}s`, 3600), "trimHint"),
+          row("trimEnd", makeSlider(
             () => (item.trimEndMs ?? 0) / 1000,
             (v) => {
               if (v > 0 && Math.round(v * 1000) <= item.trimStartMs) { msg(L("trimInvalid"), "err"); return; }
               item.trimEndMs = v > 0 ? Math.round(v * 1000) : null; elChanged();
-            }, 0, 3600, 0.5)),
+            }, 0, 600, 0.5, (v) => v > 0 ? `${v.toFixed(1)}s` : "∞", 3600)),
           row("elSound", makeToggle(`elsound-${item.id}`, () => item.soundEnabled,
             (v) => { item.soundEnabled = v; elChanged(); }, L("elSound")), "audioGateHint"),
-          row("elVolume", makeSlider(() => item.volume, (v) => { item.volume = v; elChanged(); }, 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
+          row("elVolume", makeSlider(() => item.volume, (v) => { item.volume = v; elChanged(); }, 0, 1, 0.01, (v) => `${Math.round(v * 100)}%`)),
         );
       }
     }
@@ -1065,16 +1151,27 @@ export function openSettings(
     const addCtl = el("span");
     addCtl.style.cssText = "display:flex;gap:8px;align-items:center;flex-wrap:wrap";
     addCtl.appendChild(makeButton(L("addTextElement"), "small", () => {
+      if (allElements(cfg).length >= MAX_TOTAL_ELEMENTS) { msg(L("elementLimit"), "err"); return; }
       const created = makeTextElement({
         id: `el-text-${Date.now().toString(36)}`, x: 50, y: 50, content: L("elText"),
       });
-      cfg.elements.push(created);
+      els().push(created);
       selectedElementId = created.id;
       elChanged(); render(); msg(L("elementAdded"), "ok");
     }));
-    // 从已有素材引用添加媒体元素（图片/动图/视频/声音）
+    // 从已有素材引用添加媒体元素（图片/动图/视频/声音，含其他画面已用素材）
+    refreshLegacyViews();
     const refs: Array<{ kind: BootElement["kind"]; source: "local" | "network"; ref: string; label: string }> = [];
+    for (const e of allElements(cfg)) {
+      if (e.kind === "text" || !e.ref) continue;
+      if (refs.some((r) => r.ref === e.ref && r.kind === e.kind)) continue;
+      refs.push({
+        kind: e.kind, source: e.source ?? "local", ref: e.ref,
+        label: `${kindLabel(e.kind)} · ${e.source === "network" ? L("network") : e.ref.slice(0, 18)}`,
+      });
+    }
     for (const item of cfg.playlist) {
+      if (refs.some((r) => r.ref === item.ref)) continue;
       refs.push({
         kind: item.kind === "video" ? "video" : item.animated ? "animated" : "image",
         source: item.source, ref: item.ref,
@@ -1095,26 +1192,27 @@ export function openSettings(
         (v) => {
           const r = refs[Number(v)];
           if (!r) return;
+          if (allElements(cfg).length >= MAX_TOTAL_ELEMENTS) { msg(L("elementLimit"), "err"); return; }
           const created = makeMediaElement(r.kind as Exclude<BootElement["kind"], "text">, r.source, r.ref, {
             id: `el-${r.kind}-${Date.now().toString(36)}`,
             x: 50, y: 50, w: r.kind === "audio" ? 14 : 46, h: r.kind === "audio" ? 9 : 46,
             playback: "always", fit: cfg.display.fit,
           });
-          cfg.elements.push(created);
+          els().push(created);
           selectedElementId = created.id;
           elChanged(); render(); msg(L("elementAdded"), "ok");
         },
         L("addMediaElement"),
       ));
     }
-    const wrap = group("groupElements", [
+    const wrap = group("groupScene", [
       row("addMediaElement", addCtl, refs.length ? "previewHint" : "noMediaToAdd"),
-    ], "elements");
+    ], "scene");
     const card = wrap.querySelector(".card") as HTMLElement;
     const listBox = el("div");
     listBox.id = "elementList";
-    if (!cfg.elements.length) listBox.appendChild(el2Empty());
-    cfg.elements.forEach((item, i) => {
+    if (!els().length) listBox.appendChild(el2Empty());
+    els().forEach((item, i) => {
       const div = el("div", "elrow" + (item.id === selectedElementId ? " selected" : ""));
       div.dataset.elementId = item.id;
       div.dataset.search = `${item.kind} ${searchText(lang(), "groupElements")}`;
@@ -1127,28 +1225,29 @@ export function openSettings(
         render();
       });
       const up = makeButton("↑", "small", () => {
-        if (i >= cfg.elements.length - 1) return;
-        [cfg.elements[i + 1], cfg.elements[i]] = [cfg.elements[i], cfg.elements[i + 1]];
+        if (i >= els().length - 1) return;
+        [els()[i + 1], els()[i]] = [els()[i], els()[i + 1]];
         elChanged(); render();
       });
-      up.title = L("layerUp"); up.disabled = i >= cfg.elements.length - 1;
+      up.title = L("layerUp"); up.disabled = i >= els().length - 1;
       const down = makeButton("↓", "small", () => {
         if (i === 0) return;
-        [cfg.elements[i - 1], cfg.elements[i]] = [cfg.elements[i], cfg.elements[i - 1]];
+        [els()[i - 1], els()[i]] = [els()[i], els()[i - 1]];
         elChanged(); render();
       });
       down.title = L("layerDown"); down.disabled = i === 0;
       const dup = makeButton(L("duplicateElement"), "small", () => {
+        if (allElements(cfg).length >= MAX_TOTAL_ELEMENTS) { msg(L("elementLimit"), "err"); return; }
         const copy: BootElement = JSON.parse(JSON.stringify(item));
         copy.id = `${item.id}-copy-${Date.now().toString(36)}`.slice(0, 80);
         copy.x = Math.min(100, copy.x + 4); copy.y = Math.min(100, copy.y + 4);
-        cfg.elements.splice(i + 1, 0, copy);
+        els().splice(i + 1, 0, copy);
         selectedElementId = copy.id;
         elChanged(); render(); msg(L("elementAdded"), "ok");
       });
       const del = makeButton(L("deleteItem"), "small danger", () => {
-        cfg.elements.splice(i, 1);
-        if (selectedElementId === item.id) selectedElementId = cfg.elements[0]?.id ?? null;
+        els().splice(i, 1);
+        if (selectedElementId === item.id) selectedElementId = els()[0]?.id ?? null;
         elChanged(); render(); msg(L("elementDeleted"), "ok");
       });
       div.append(meta, pick, up, down, dup, del);
@@ -1322,7 +1421,7 @@ export function openSettings(
       if (!f) return;
       msg(L("working"));
       const imported = await api.importJson(await f.text());
-      if (imported) { cfg = validateConfig(imported).config; selectedElementId = cfg.elements[0]?.id ?? null; invalid = false; render(); msg(L("importOk"), "ok"); }
+      if (imported) { cfg = validateConfig(imported).config; sceneIndex = 0; selectedElementId = els()[0]?.id ?? null; invalid = false; render(); msg(L("importOk"), "ok"); }
       else msg(L("importFailed"), "err");
     });
     let confirmingReset = false;
@@ -1336,7 +1435,7 @@ export function openSettings(
       }
       const fresh = await api.reset();
       cfg = validateConfig(fresh ?? defaultConfig()).config;
-      selectedElementId = cfg.elements[0]?.id ?? null;
+      sceneIndex = 0; selectedElementId = els()[0]?.id ?? null;
       invalid = false;
       render();
       msg(L("restored"), "ok");
@@ -1375,24 +1474,64 @@ export function openSettings(
     return wrap;
   };
 
-  const aboutGroup = () => {
-    const p = el("div", "empty", L("aboutText"));
-    p.dataset.search = searchText(lang(), "aboutText");
-    const wrap = group("groupAbout", [], "about");
+  /* 说明与关于：内置说明（中英双语离线）+ 建议收集（Issues 外链用户点击/复制诊断/模板）+ 关于 */
+  const helpGroup = () => {
+    const wrap = group("groupHelp", [], "help");
     const card = wrap.querySelector(".card") as HTMLElement;
-    card.appendChild(p);
+    const section = (titleKey: I18nKey, body: Node, searchKeys: I18nKey[]) => {
+      const t = el("div", "gtitle", L(titleKey));
+      t.dataset.search = searchKeys.map((k) => searchText(lang(), k)).join(" ");
+      const b = el("div");
+      b.dataset.search = t.dataset.search;
+      b.appendChild(body);
+      card.append(t, b);
+    };
+    section("guideTitle", el("div", "guide", L("guideBody")), ["guideTitle", "guideBody"]);
+    const feedback = el("div");
+    feedback.appendChild(el("div", "guide", L("feedbackHint")));
+    const fbBar = el("div");
+    fbBar.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;padding:4px 0 10px";
+    const issues = el("a", "btn primary", L("openIssues")) as HTMLAnchorElement;
+    issues.href = "https://github.com/Mougic/dsh-bootscreen/issues";
+    issues.target = "_blank";
+    issues.rel = "noopener noreferrer";
+    issues.style.cssText = "text-decoration:none;display:inline-flex;align-items:center;min-height:44px;border-radius:10px;padding:8px 14px;background:var(--blue);color:#fff;font-size:14px";
+    fbBar.append(
+      issues,
+      makeButton(L("copyDiagnostics"), "small", () => {
+        void copyText(JSON.stringify(sanitizeDiagnostics(diag, {
+          entryStatus: api.entryStatus(),
+          entryProbe: api.entryProbe(),
+        }), null, 2));
+      }),
+      makeButton(L("copySuggestionTemplate"), "small", () =>
+        void copyText(L("suggestionTemplate").replace("{version}", `v${VERSION}`))),
+    );
+    feedback.appendChild(fbBar);
+    section("feedbackTitle", feedback, ["feedbackTitle", "feedbackHint", "openIssues"]);
+    const about = el("div");
+    about.appendChild(el("div", "guide", L("aboutText")));
+    const aboutRow = (label: string, value: string) => {
+      const r = el("div", "row");
+      r.append(el("span", "lab", label), el("span", "", value));
+      return r;
+    };
+    about.append(
+      aboutRow(L("appName"), `v${VERSION}`),
+      aboutRow(L("aboutLicense"), "MIT"),
+      aboutRow(L("aboutRepo"), "github.com/Mougic/dsh-bootscreen"),
+      aboutRow(L("sceneCount"), String(cfg.scenes.length)),
+    );
     /* 更新指引：裸 Git URL 重装会因依赖规格未变化被安装器拒绝，必须带版本标签 */
     const ver = sanitizeDiagnostics(diag).version;
     const updateUrl = "https://github.com/Mougic/dsh-bootscreen.git#v" + (ver ?? VERSION);
-    const hint = el("div", "empty", L("updateHint"));
-    hint.dataset.search = searchText(lang(), "updateHint") + " " + searchText(lang(), "updateTitle");
-    card.appendChild(hint);
+    about.appendChild(el("div", "guide", L("updateHint")));
     const urlRow = el("div", "row");
-    urlRow.dataset.search = hint.dataset.search;
     const urlText = el("span", "", updateUrl);
     urlText.style.wordBreak = "break-all";
     urlRow.append(urlText, makeButton(L("copyUpdateUrl"), "small", () => void copyText(updateUrl)));
-    card.appendChild(urlRow);
+    about.appendChild(urlRow);
+    section("groupAbout", about, ["groupAbout", "aboutText", "updateHint", "updateTitle"]);
     return wrap;
   };
 
@@ -1408,7 +1547,10 @@ export function openSettings(
     const lines: Array<[string, string]> = [
       [L("lastOutcome"), clean.lastOutcome ? String(clean.lastOutcome) : "—"],
       [L("entryStatus"), api.entryStatus() === "injected" ? L("entryInjected") : L("entryNotFound")],
+      [L("firstFrameMs"), typeof clean.firstFrameMs === "number" ? `${clean.firstFrameMs}ms` : "—"],
+      [L("sceneCount"), String(cfg.scenes.length)],
     ];
+    if (clean.immediately === true) lines.push([L("diagnostics"), L("immediatelyNote")]);
     if (!diag) lines.push([L("diagnostics"), L("diagUnavailable")]);
     for (const [k, v] of lines) {
       const r = el("div", "row");
@@ -1429,14 +1571,25 @@ export function openSettings(
 
   /* ---------- 类目钻入导航 + 实时预览画布 + 搜索 ---------- */
   let searchQuery = "";
+  const CAT_ICONS: Record<string, { bg: string; path: string }> = {
+    scene: { bg: "#0071e3", path: '<rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="9" cy="10" r="1.6"/><path d="M3 17l5-4 4 3 3-2 6 4"/>' },
+    playback: { bg: "#bf5af2", path: '<circle cx="12" cy="12" r="9"/><path d="M10 8.5v7l6-3.5z"/>' },
+    assets: { bg: "#ff9500", path: '<path d="M4 8a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/>' },
+    sound: { bg: "#ff2d55", path: '<path d="M4 10v4h3l5 4V6l-5 4z"/><path d="M15.5 9.5a4 4 0 0 1 0 5M18 7a7.5 7.5 0 0 1 0 10"/>' },
+    general: { bg: "#8e8e93", path: '<circle cx="12" cy="12" r="3.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/>' },
+    icon: { bg: "#34c759", path: '<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M7 16c3-5 7-5 10 0"/>' },
+    data: { bg: "#5e5ce6", path: '<ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/>' },
+    help: { bg: "#64d2ff", path: '<path d="M5 4h13a1 1 0 0 1 1 1v15H6a1 1 0 0 1-1-1z"/><path d="M5 16a2 2 0 0 1 2-2h12"/>' },
+  };
   const CATEGORIES: Array<{ id: string; title: I18nKey; hint: I18nKey; value: () => string }> = [
-    { id: "elements", title: "groupElements", hint: "catHintElements", value: () => String(cfg.elements.length) },
+    { id: "scene", title: "groupScene", hint: "catHintScene", value: () => `${cfg.scenes.length}` },
     { id: "playback", title: "groupPlayback", hint: "catHintPlayback", value: () => `${cfg.timing.fallbackMs / 1000}s` },
     { id: "assets", title: "groupAssets", hint: "catHintAssets", value: () => String(cfg.playlist.length) },
+    { id: "sound", title: "groupSound", hint: "catHintSound", value: () => cfg.audio.videoSound || cfg.audio.bgm.enabled ? "" : "off" },
     { id: "general", title: "groupGeneral", hint: "catHintGeneral", value: () => cfg.entryMode === "never" ? "Alt+Shift+B" : L("entryAlways") },
     { id: "icon", title: "groupIcon", hint: "catHintIcon", value: () => "" },
     { id: "data", title: "groupData", hint: "catHintData", value: () => "" },
-    { id: "about", title: "groupAbout", hint: "catHintAbout", value: () => `v${VERSION}` },
+    { id: "help", title: "groupHelp", hint: "catHintHelp", value: () => `v${VERSION}` },
   ];
   const applyView = () => {
     const q = searchQuery.trim().toLowerCase();
@@ -1508,7 +1661,12 @@ export function openSettings(
     const head = el("div", "head");
     const mark = el("span", "mark");
     mark.innerHTML = canopyIconSvg(30, "color");
-    head.append(mark, el("h2", "", L("appName")));
+    const statusKind = invalid ? "bad" : !cfg.enabled ? "off" : cfg.safeMode ? "safe" : "";
+    const statusDot = el("span", "statusdot" + (statusKind ? " " + statusKind : ""));
+    statusDot.title = invalid ? L("statusInvalid") : !cfg.enabled ? L("statusDisabled")
+      : cfg.safeMode ? L("statusSafe") : L("statusEnabled");
+    statusDot.setAttribute("aria-label", statusDot.title);
+    head.append(mark, el("h2", "", L("appName")), el("span", "badge", `v${VERSION}`), statusDot);
     sheet.append(head, el("div", "sub", L("subtitle")));
     if (invalid) {
       const banner = el("div", "banner");
@@ -1517,7 +1675,7 @@ export function openSettings(
         makeButton(L("restoreDefault"), "small primary", async () => {
           const fresh = await api.reset();
           cfg = validateConfig(fresh ?? defaultConfig()).config;
-          selectedElementId = cfg.elements[0]?.id ?? null;
+          sceneIndex = 0; selectedElementId = els()[0]?.id ?? null;
           invalid = false;
           render();
           msg(L("restored"), "ok");
@@ -1525,9 +1683,111 @@ export function openSettings(
       );
       sheet.appendChild(banner);
     }
-    /* 顶部实时预览画布：与启动层共用 renderElements（所见即所得），可拖动/缩放/旋转/双击改字 */
+    /* 实时预览画布 sticky 常驻顶部（一级/二级页都在）：与启动层共用 renderElements，
+       可直接拖动编辑；上方画面条新增/复制/删除/排序/改名；全屏预览看真实比例。 */
     const previewWrap = el("div", "previewwrap");
-    previewWrap.appendChild(el("div", "previewlabel", L("previewCanvas")));
+    const previewHead = el("div", "previewhead");
+    previewHead.append(
+      el("div", "previewlabel", L("previewCanvas")),
+      makeButton(L("fullscreenPreview"), "small", async () => {
+        host.style.display = "none";
+        try {
+          await Promise.race([api.preview(collect()), new Promise((r) => setTimeout(r, 20000))]);
+        } catch { /* 预览异常也恢复 */ }
+        if (!closed) host.style.display = "";
+      }),
+    );
+    previewWrap.appendChild(previewHead);
+    const sceneBar = el("div", "scenebar");
+    sceneBar.setAttribute("aria-label", L("sceneBar"));
+    cfg.scenes.forEach((sc, i) => {
+      const chip = el("span", "scenechip" + (i === sceneIndex ? " selected" : ""));
+      chip.dataset.sceneId = sc.id;
+      const nameBtn = el("button", "chipname", sc.name);
+      nameBtn.type = "button";
+      nameBtn.addEventListener("click", () => {
+        sceneIndex = i;
+        selectedElementId = els()[0]?.id ?? null;
+        render();
+      });
+      chip.appendChild(nameBtn);
+      if (i === sceneIndex) {
+        const mkChipBtn = (label: string, title: string, fn: () => void, disabled = false) => {
+          const b = el("button", "chipbtn", label);
+          b.type = "button"; b.title = title; b.setAttribute("aria-label", title); b.disabled = disabled;
+          b.addEventListener("click", fn);
+          return b;
+        };
+        chip.append(
+          mkChipBtn("✎", L("renameScene"), () => {
+            const input = el("input");
+            input.type = "text"; input.maxLength = 40; input.value = sc.name;
+            input.setAttribute("aria-label", L("renameScene"));
+            nameBtn.replaceWith(input);
+            input.focus(); input.select();
+            let done = false;
+            const commit = () => {
+              if (done) return; done = true;
+              sc.name = input.value.trim().slice(0, 40) || sc.name;
+              render();
+            };
+            input.addEventListener("change", commit);
+            input.addEventListener("blur", commit);
+            input.addEventListener("keydown", (e) => {
+              if (e.key === "Enter") commit();
+              if (e.key === "Escape") { e.stopPropagation(); done = true; render(); }
+            });
+          }),
+          mkChipBtn("‹", L("moveUp"), () => {
+            if (i === 0) return;
+            [cfg.scenes[i - 1], cfg.scenes[i]] = [cfg.scenes[i], cfg.scenes[i - 1]];
+            sceneIndex = i - 1; render();
+          }, i === 0),
+          mkChipBtn("›", L("moveDown"), () => {
+            if (i >= cfg.scenes.length - 1) return;
+            [cfg.scenes[i + 1], cfg.scenes[i]] = [cfg.scenes[i], cfg.scenes[i + 1]];
+            sceneIndex = i + 1; render();
+          }, i >= cfg.scenes.length - 1),
+          mkChipBtn("⧉", L("duplicateScene"), () => {
+            if (cfg.scenes.length >= MAX_SCENES) { msg(L("sceneLimit"), "err"); return; }
+            if (allElements(cfg).length + sc.elements.length > MAX_TOTAL_ELEMENTS) { msg(L("elementLimit"), "err"); return; }
+            const copy: BootScene = JSON.parse(JSON.stringify(sc));
+            copy.id = `scene-${Date.now().toString(36)}`;
+            copy.name = `${sc.name} 2`.slice(0, 40);
+            copy.elements.forEach((e, k) => { e.id = `${e.id}-c${Date.now().toString(36)}${k}`.slice(0, 80); });
+            cfg.scenes.splice(i + 1, 0, copy);
+            sceneIndex = i + 1;
+            selectedElementId = els()[0]?.id ?? null;
+            render(); msg(L("sceneAdded"), "ok");
+          }),
+          mkChipBtn("✕", L("deleteScene"), () => {
+            if (cfg.scenes.length <= 1) { msg(L("sceneLastOne"), "err"); return; }
+            cfg.scenes.splice(i, 1);
+            sceneIndex = Math.max(0, Math.min(sceneIndex, cfg.scenes.length - 1));
+            selectedElementId = els()[0]?.id ?? null;
+            render(); msg(L("sceneDeleted"), "ok");
+          }),
+        );
+      }
+      sceneBar.appendChild(chip);
+    });
+    const addSceneBtn = el("button", "addscene", `+ ${L("addScene")}`);
+    addSceneBtn.type = "button";
+    addSceneBtn.addEventListener("click", () => {
+      if (cfg.scenes.length >= MAX_SCENES) { msg(L("sceneLimit"), "err"); return; }
+      if (allElements(cfg).length >= MAX_TOTAL_ELEMENTS) { msg(L("elementLimit"), "err"); return; }
+      const created = makeScene({
+        id: `scene-${Date.now().toString(36)}`,
+        name: `${L("sceneBar")} ${cfg.scenes.length + 1}`,
+        elements: [makeTextElement({ id: `el-text-${Date.now().toString(36)}`, x: 50, y: 86 })],
+      });
+      cfg.scenes.push(created);
+      sceneIndex = cfg.scenes.length - 1;
+      selectedElementId = els()[0]?.id ?? null;
+      render(); msg(L("sceneAdded"), "ok");
+    });
+    sceneBar.appendChild(addSceneBtn);
+    previewWrap.appendChild(sceneBar);
     const previewCanvas = el("div", "previewcanvas");
     previewCanvas.setAttribute("aria-label", L("previewCanvas"));
     previewWrap.appendChild(previewCanvas);
@@ -1550,7 +1810,13 @@ export function openSettings(
       btn.dataset.catNav = cat.id;
       const main = el("span", "catmain", L(cat.title));
       main.appendChild(el("span", "cathint", L(cat.hint)));
-      btn.append(main, el("span", "catval", cat.value()), el("span", "chev", "›"));
+      const iconTile = el("span", "caticon");
+      const iconDef = CAT_ICONS[cat.id];
+      if (iconDef) {
+        iconTile.style.background = iconDef.bg;
+        iconTile.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconDef.path}</svg>`;
+      }
+      btn.append(iconTile, main, el("span", "catval", cat.value()), el("span", "chev", "›"));
       btn.addEventListener("click", () => { view = cat.id; applyView(); sheet.scrollTop = 0; });
       catList.appendChild(btn);
     }
@@ -1562,7 +1828,7 @@ export function openSettings(
     backBar.append(backBtn, el("span", "backtitle", ""));
     sheet.appendChild(backBar);
 
-    sheet.append(elementsGroup(), playbackGroup(), assetsGroup(), generalGroup(), iconGroup(), dataGroup(), aboutGroup());
+    sheet.append(elementsGroup(), playbackGroup(), assetsGroup(), soundGroup(), generalGroup(), iconGroup(), dataGroup(), helpGroup());
     sheet.appendChild(el("div", "noresult", L("noResults")));
     const bar = el("div", "bar");
     bar.append(
@@ -1571,7 +1837,7 @@ export function openSettings(
         if (ok) invalid = false;
         msg(ok ? L("saved") : L("saveFailed"), ok ? "ok" : "err");
       }),
-      makeButton(L("preview"), "", async () => {
+      makeButton(L("fullscreenPreview"), "", async () => {
         host.style.display = "none";
         try {
           await Promise.race([
@@ -1591,11 +1857,12 @@ export function openSettings(
     // 挂载实时预览（编辑模式不出声；拖动直接改元素坐标，结束刷新编辑控件）
     previewHandle = renderElements(previewCanvas, cfg, {
       editable: true,
+      elements: els(),
       selectedId: selectedElementId,
       pinnedSequenceId: selectedElementId,
       onSelect: (id) => {
         selectedElementId = id;
-        if (view === "home" && !searchQuery.trim()) { view = "elements"; applyView(); }
+        if (view === "home" && !searchQuery.trim()) { view = "scene"; applyView(); }
         root.querySelectorAll<HTMLElement>(".elrow").forEach((r) =>
           r.classList.toggle("selected", r.dataset.elementId === id));
         const box = root.querySelector("#elementEditor") as HTMLElement | null;

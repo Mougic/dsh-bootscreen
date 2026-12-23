@@ -1,26 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
-<defs><radialGradient id="bg" cx="50%" cy="20%" r="120%"><stop offset="0" stop-color="#2c2c34"/><stop offset=".55" stop-color="#141419"/><stop offset="1" stop-color="#0b0b0f"/></radialGradient></defs>
 <rect width="960" height="600" fill="#f5f5f7"/>
-<text x="60" y="58" font-size="26" font-weight="600" fill="#1d1d1f">DSH 天幕 · 元素编辑</text>
-<text x="60" y="88" font-size="15" fill="#6e6e73">顶部实时预览画布（示意图）· 设置改动实时反映 · 拖动 / 缩放 / 旋转 / 双击改字</text>
-<rect x="60" y="112" width="560" height="315" rx="18" fill="url(#bg)"/>
-<rect x="150" y="160" width="300" height="170" rx="14" fill="#0a84ff" opacity=".55" transform="rotate(-4 300 245)"/>
-<rect x="150" y="160" width="300" height="170" rx="14" fill="none" stroke="#0a84ff" stroke-width="3" transform="rotate(-4 300 245)"/>
-<circle cx="452" cy="338" r="11" fill="#0a84ff" stroke="#fff" stroke-width="3"/>
-<circle cx="300" cy="128" r="11" fill="#0a84ff" stroke="#fff" stroke-width="3"/>
-<rect x="205" y="352" width="270" height="46" rx="23" fill="rgba(28,28,34,.65)" stroke="rgba(255,255,255,.25)"/>
-<text x="340" y="381" font-size="19" fill="#ffd60a" text-anchor="middle">正在启动 DSH…</text>
-<rect x="500" y="140" width="92" height="36" rx="12" fill="rgba(28,28,34,.65)" stroke="rgba(255,255,255,.35)" stroke-dasharray="5 4"/>
-<text x="546" y="163" font-size="15" fill="#f5f5f7" text-anchor="middle">♪ 声音</text>
-<rect x="650" y="112" width="250" height="315" rx="18" fill="#fff"/>
-<text x="678" y="152" font-size="17" font-weight="600" fill="#1d1d1f">类目</text>
-<g font-size="16" fill="#1d1d1f">
-<text x="678" y="196">元素编辑</text><text x="678" y="240">播放</text><text x="678" y="284">素材</text>
-<text x="678" y="328">通用与入口</text><text x="678" y="372">图标</text><text x="678" y="416">数据与诊断</text>
-</g>
-<g font-size="18" fill="#98989f"><text x="862" y="196">›</text><text x="862" y="240">›</text><text x="862" y="284">›</text><text x="862" y="328">›</text><text x="862" y="372">›</text><text x="862" y="416">›</text></g>
-<g stroke="#e8e8ed"><path d="M678 212h194M678 256h194M678 300h194M678 344h194M678 388h194"/></g>
-<text x="60" y="472" font-size="15" fill="#6e6e73">文字 / 图片 / 动图 / 视频 / 声音同屏组合；音视频裁剪为播放起止点，不改源文件</text>
-<text x="60" y="502" font-size="15" fill="#6e6e73">悬浮入口默认不显示：官方设置「天幕」子按钮 + Alt+Shift+B 为主入口</text>
-<text x="880" y="566" font-size="14" fill="#98989f" text-anchor="end">示意图</text>
+
+<text x="60" y="70" font-size="24" font-weight="600" fill="#1d1d1f">元素编辑 · 九宫格位置 · 滑杆全覆盖</text>
+<defs><radialGradient id="pv2" cx="50%" cy="20%" r="120%"><stop offset="0" stop-color="#2c2c34"/><stop offset=".55" stop-color="#141419"/><stop offset="1" stop-color="#0b0b0f"/></radialGradient></defs>
+<rect x="60" y="100" width="420" height="270" rx="18" fill="url(#pv2)"/>
+<rect x="150" y="286" width="240" height="48" rx="14" fill="rgba(255,255,255,.12)" stroke="#0a84ff" stroke-width="2"/>
+<text x="270" y="316" font-size="16" fill="#f5f5f7" text-anchor="middle">正在启动 DSH…</text>
+<circle cx="390" cy="334" r="10" fill="#0a84ff" stroke="#ffffff" stroke-width="2"/>
+<circle cx="270" cy="262" r="10" fill="#0a84ff" stroke="#ffffff" stroke-width="2"/>
+<text x="60" y="410" font-size="14" fill="#6e6e73">拖动移动 · 拖角缩放 · 顶部圆点旋转 · 双击改字</text>
+<text x="60" y="438" font-size="14" fill="#6e6e73">文字 / 图片 / 动图 / 视频 / 声音同屏组合</text>
+<text x="540" y="140" font-size="15" font-weight="600" fill="#1d1d1f">文字位置（九宫格）</text>
+<rect x="540" y="196" width="44" height="44" rx="10" fill="#ffffff" stroke="#d2d2d7"/><circle cx="562" cy="218" r="4" fill="#aeaeb2"/><rect x="592" y="196" width="44" height="44" rx="10" fill="#ffffff" stroke="#d2d2d7"/><circle cx="614" cy="218" r="4" fill="#aeaeb2"/><rect x="644" y="196" width="44" height="44" rx="10" fill="#ffffff" stroke="#d2d2d7"/><circle cx="666" cy="218" r="4" fill="#aeaeb2"/><rect x="540" y="248" width="44" height="44" rx="10" fill="#ffffff" stroke="#d2d2d7"/><circle cx="562" cy="270" r="4" fill="#aeaeb2"/><rect x="592" y="248" width="44" height="44" rx="10" fill="#ffffff" stroke="#d2d2d7"/><circle cx="614" cy="270" r="4" fill="#aeaeb2"/><rect x="644" y="248" width="44" height="44" rx="10" fill="#ffffff" stroke="#d2d2d7"/><circle cx="666" cy="270" r="4" fill="#aeaeb2"/><rect x="540" y="300" width="44" height="44" rx="10" fill="#ffffff" stroke="#d2d2d7"/><circle cx="562" cy="322" r="4" fill="#aeaeb2"/><rect x="592" y="300" width="44" height="44" rx="10" fill="#e8f1fd" stroke="#0071e3"/><circle cx="614" cy="322" r="4" fill="#0071e3"/><rect x="644" y="300" width="44" height="44" rx="10" fill="#ffffff" stroke="#d2d2d7"/><circle cx="666" cy="322" r="4" fill="#aeaeb2"/>
+<text x="720" y="240" font-size="13" fill="#6e6e73">点选即定位，</text>
+<text x="720" y="264" font-size="13" fill="#6e6e73">也可预览里拖动</text>
+<text x="540" y="397" font-size="14" fill="#1d1d1f">横向位置</text><rect x="640" y="392" width="170" height="5" rx="2.5" fill="#e8e8ed"/><rect x="640" y="392" width="60" height="5" rx="2.5" fill="#0071e3"/><circle cx="700" cy="394" r="11" fill="#ffffff" stroke="#d2d2d7"/><text x="872" y="397" font-size="13" fill="#0071e3" text-anchor="end">50%</text><text x="540" y="441" font-size="14" fill="#1d1d1f">纵向位置</text><rect x="640" y="436" width="170" height="5" rx="2.5" fill="#e8e8ed"/><rect x="640" y="436" width="90" height="5" rx="2.5" fill="#0071e3"/><circle cx="730" cy="438" r="11" fill="#ffffff" stroke="#d2d2d7"/><text x="872" y="441" font-size="13" fill="#0071e3" text-anchor="end">86%</text><text x="540" y="485" font-size="14" fill="#1d1d1f">不透明度</text><rect x="640" y="480" width="170" height="5" rx="2.5" fill="#e8e8ed"/><rect x="640" y="480" width="120" height="5" rx="2.5" fill="#0071e3"/><circle cx="760" cy="482" r="11" fill="#ffffff" stroke="#d2d2d7"/><text x="872" y="485" font-size="13" fill="#0071e3" text-anchor="end">85%</text><text x="540" y="529" font-size="14" fill="#1d1d1f">旋转</text><rect x="640" y="524" width="170" height="5" rx="2.5" fill="#e8e8ed"/><rect x="640" y="524" width="150" height="5" rx="2.5" fill="#0071e3"/><circle cx="790" cy="526" r="11" fill="#ffffff" stroke="#d2d2d7"/><text x="872" y="529" font-size="13" fill="#0071e3" text-anchor="end">0°</text>
+<text x="540" y="580" font-size="13" fill="#6e6e73">全部数值滑杆 + 取值，点按取值输入精确值</text>
+
+<text x="900" y="572" font-size="15" fill="#8e8e93" text-anchor="end">示意图 Illustration</text>
 </svg>

@@ -75,10 +75,10 @@ test("天幕图标两版导出", () => {
   assert.match(canopyIconSvg(64, "color"), /#0a84ff/);
 });
 
-test("文字位置 7 种与 config 一致；填充方式映射", () => {
-  assert.equal(TEXT_POSITIONS.length, 7);
+test("文字位置九宫格 9 种与 config 一致；填充方式映射", () => {
+  assert.equal(TEXT_POSITIONS.length, 9);
   const css = TEXT_POSITIONS.map((pos) => textPositionCss(pos));
-  assert.equal(new Set(css).size, 7, "7 种位置 CSS 互不相同");
+  assert.equal(new Set(css).size, 9, "9 种位置 CSS 互不相同");
   assert.match(textPositionCss("top-left"), /left:24px;top:/);
   assert.match(textPositionCss("top-right"), /right:24px;top:/);
   assert.match(textPositionCss("bottom-right"), /right:24px;bottom:/);

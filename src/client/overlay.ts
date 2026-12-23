@@ -7,7 +7,8 @@
 // 音视频裁剪为保守实现：播放时 seek 到 trimStart、到 trimEnd 停/推进/循环，不改源文件；
 // seek 精度受关键帧与解码器影响，非帧精确剪辑（设置页与 README 明示）。
 import {
-  isElementAudible, type BootConfig, type BootElement, type PlaylistItem,
+  effectiveEnterAnim, effectiveExitAnim, effectiveExitMs, isElementAudible, nextSceneIndex,
+  type BootConfig, type BootElement, type BootScene, type EnterAnim, type ExitAnim, type PlaylistItem,
 } from "../core/config.ts";
 import { nextIndex } from "../core/playlist.ts";
 import { renderTextTemplate } from "../core/text-template.ts";
@@ -16,8 +17,22 @@ import { normalizeLang, t } from "./i18n.ts";
 export interface OverlayHandle {
   host: HTMLElement;
   fadeOut(ms: number): void;
+  /** 当前画面退出动画实际时长（钳制 ≤400ms，reduced-motion 短淡出），销毁定时器据此。 */
+  exitDurationMs(): number;
   destroy(): void;
   setOnAssetFailed(cb: () => void): void;
+}
+
+/** 纯函数：进/出动画预设 → 起始样式（transform/filter/opacity），ease-out 过渡到恒等/消失。 */
+export function animFromStyle(anim: EnterAnim | ExitAnim): string {
+  switch (anim) {
+    case "slide-up": return "opacity:0;transform:translateY(36px)";
+    case "slide-down": return "opacity:0;transform:translateY(36px)";
+    case "zoom": return "opacity:0;transform:scale(.94)";
+    case "blur": return "opacity:0;filter:blur(14px);transform:scale(1.02)";
+    case "fade": return "opacity:0";
+    default: return "opacity:1";
+  }
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -28,7 +43,9 @@ export function textPositionCss(position: string): string {
     case "top-left": return "left:24px;top:10%";
     case "top-center": return "left:50%;transform:translateX(-50%);top:10%";
     case "top-right": return "right:24px;top:10%";
-    case "center": return "left:50%;top:58%;transform:translate(-50%,-50%)";
+    case "middle-left": return "left:24px;top:50%;transform:translateY(-50%)";
+    case "middle-right": return "right:24px;top:50%;transform:translateY(-50%)";
+    case "center": return "left:50%;top:50%;transform:translate(-50%,-50%)";
     case "bottom-left": return "left:24px;bottom:10%";
     case "bottom-right": return "right:24px;bottom:10%";
     case "bottom-center":
@@ -71,13 +88,16 @@ export function reachedTrimEnd(el: Pick<BootElement, "trimEndMs">, currentMs: nu
   return el.trimEndMs !== null && el.trimEndMs !== undefined && currentMs >= el.trimEndMs;
 }
 
-/** 安全模式下可播元素：network 整表忽略（本地优先、安全参数最高优先级）。 */
-export function playableElements(cfg: BootConfig, safeMode: boolean): BootElement[] {
-  return (cfg.elements ?? []).filter((e) => e.visible && (!safeMode || e.source !== "network"));
+/** 安全模式下可播元素：network 整表忽略（本地优先、安全参数最高优先级）。
+ *  elements 缺省取第一画面；cfg.elements 被整体赋新数组（旧直改）时以其为准。 */
+export function playableElements(cfg: BootConfig, safeMode: boolean, elements?: BootElement[]): BootElement[] {
+  const first = cfg.scenes?.[0]?.elements;
+  const els = elements ?? (cfg.elements && first && cfg.elements !== first ? cfg.elements : first ?? cfg.elements ?? []);
+  return els.filter((e) => e.visible && (!safeMode || e.source !== "network"));
 }
 
 export interface ElementsHandle {
-  update(cfg: BootConfig): void;
+  update(cfg: BootConfig, elements?: BootElement[]): void;
   setSelected(id: string | null): void;
   destroy(): void;
 }
@@ -93,6 +113,8 @@ export interface RenderElementsOpts {
   onAssetFailed?: () => void;
   /** 编辑预览固定展示的 sequence 元素（选中时）；缺省展示第一条。 */
   pinnedSequenceId?: string | null;
+  /** 指定画面元素（多画面/设置预览选中画面）；缺省第一画面。 */
+  elements?: BootElement[];
 }
 
 interface ElNode {
@@ -151,7 +173,7 @@ export function renderElements(
   let sequenceIndex = -1;
   let failures = 0;
 
-  const sequenceEls = () => playableElements(cfg, safeMode)
+  const sequenceEls = () => playableElements(cfg, safeMode, opts.elements)
     .filter((e) => e.playback === "sequence" && e.kind !== "text" && e.kind !== "audio");
   const currentSequenceId = (): string | null => {
     const seq = sequenceEls();
@@ -413,7 +435,7 @@ export function renderElements(
           el.x = clamp(orig.x + dxPct, 0, 100);
           el.y = clamp(orig.y + dyPct, 0, 100);
         }
-        const idx = playableElements(cfg, safeMode).findIndex((x) => x.id === el.id);
+        const idx = playableElements(cfg, safeMode, opts.elements).findIndex((x) => x.id === el.id);
         applyWrapStyle(node, Math.max(0, idx));
         opts.onChange?.(el);
       };
@@ -432,7 +454,7 @@ export function renderElements(
 
   function sync() {
     if (destroyed) return;
-    const els = playableElements(cfg, safeMode);
+    const els = playableElements(cfg, safeMode, opts.elements);
     const seq = sequenceEls();
     if (sequenceIndex < 0 && seq.length) sequenceIndex = 0;
     if (sequenceIndex >= seq.length) sequenceIndex = Math.max(0, seq.length - 1);
@@ -471,7 +493,11 @@ export function renderElements(
   scheduleSequence();
 
   return {
-    update(next: BootConfig) { cfg = next; sync(); },
+    update(next: BootConfig, elements?: BootElement[]) {
+      cfg = next;
+      if (elements) opts.elements = elements;
+      sync();
+    },
     setSelected(id: string | null) { selectedId = id; sync(); },
     destroy() {
       if (destroyed) return;
@@ -522,25 +548,103 @@ export function createOverlay(cfg: BootConfig, safeMode: boolean, opts: { previe
 
   let destroyed = false;
   let onAssetFailed: (() => void) | null = null;
-  // 快照元素首帧：同步渲染全部元素（文字/图像/影音/动图/视频布局），不等 host、不等定时器
-  const elements = renderElements(stageHost, cfg, {
-    safeMode,
-    onAssetFailed: () => { try { onAssetFailed?.(); } catch { /* ignore */ } },
-  });
+  // 多画面：每画面一个绝对定位层，顺序循环/单场景/播完停，画面间交叉淡化；
+  // 快照首帧同步渲染第一画面全部元素（文字/图像/影音/动图/视频布局），不等 host、不等定时器。
+  // 内容区全覆盖同色融合：层铺满 web 内容区并与标题栏同为深色磨砂；原生窗口按钮在 web
+  // 内容之外，插件不覆盖（覆盖会困住用户，违背可跳过原则）。
+  const scenes: BootScene[] = cfg.scenes?.length ? cfg.scenes : [];
+  let sceneIndex = 0;
+  let sceneTimer: ReturnType<typeof setTimeout> | null = null;
+  const sceneLayers: Array<{ host: HTMLElement; handle: ReturnType<typeof renderElements> }> = [];
+
+  const mountScene = (idx: number, animateIn: boolean) => {
+    const scene = scenes[idx];
+    const host = document.createElement("div");
+    host.className = "scene-layer";
+    host.dataset.sceneId = scene?.id ?? "";
+    host.style.cssText = "position:absolute;inset:0;transition:opacity 400ms ease-out,transform 400ms ease-out,filter 400ms ease-out;";
+    stageHost.appendChild(host);
+    const handle = renderElements(host, cfg, {
+      safeMode,
+      elements: scene?.elements,
+      onAssetFailed: () => { try { onAssetFailed?.(); } catch { /* ignore */ } },
+    });
+    const entry = { host, handle };
+    sceneLayers.push(entry);
+    if (animateIn && scene) {
+      const anim = effectiveEnterAnim(scene.enterAnim, reducedMotion);
+      const ms = reducedMotion ? Math.min(scene.enterMs, 80) : scene.enterMs;
+      if (anim !== "none" && ms > 0) {
+        host.style.transition = "none";
+        host.style.cssText += animFromStyle(anim) + ";";
+        // 下一帧过渡到恒等（ease-out）；首帧 DOM 已同步就位，动画不阻塞挂载
+        requestAnimationFrame(() => {
+          if (destroyed) return;
+          host.style.transition = `opacity ${ms}ms ease-out,transform ${ms}ms ease-out,filter ${ms}ms ease-out`;
+          host.style.opacity = "1";
+          host.style.transform = "";
+          host.style.filter = "";
+        });
+      }
+    }
+    return entry;
+  };
+
+  const scheduleScene = () => {
+    if (sceneTimer) { clearTimeout(sceneTimer); sceneTimer = null; }
+    if (destroyed || scenes.length <= 1) return;
+    const next = nextSceneIndex(sceneIndex, scenes.length, cfg.scenePlayMode ?? "loop");
+    if (next < 0) return; // single/once 播完停
+    const stay = Math.max(500, scenes[sceneIndex]?.durationMs ?? 4000);
+    sceneTimer = setTimeout(() => {
+      if (destroyed) return;
+      const prev = sceneLayers[sceneLayers.length - 1];
+      const prevScene = scenes[sceneIndex];
+      sceneIndex = next;
+      mountScene(next, true);
+      // 旧画面走其退出动画交叉淡化后销毁（≤400ms，不拖延整层终止语义）
+      if (prev && prevScene) {
+        const anim = effectiveExitAnim(prevScene.exitAnim, reducedMotion);
+        const ms = effectiveExitMs(prevScene, reducedMotion, fade);
+        prev.host.style.transition = `opacity ${ms}ms ease-out,transform ${ms}ms ease-out,filter ${ms}ms ease-out`;
+        prev.host.style.cssText += animFromStyle(anim === "none" ? "fade" : anim) + ";";
+        setTimeout(() => {
+          prev.handle.destroy();
+          try { prev.host.remove(); } catch { /* ignore */ }
+          const at = sceneLayers.indexOf(prev);
+          if (at >= 0) sceneLayers.splice(at, 1);
+        }, ms + 60);
+      }
+      scheduleScene();
+    }, stay);
+  };
+
+  mountScene(0, true);
+  scheduleScene();
 
   return {
     host,
+    exitDurationMs() {
+      return effectiveExitMs(scenes[sceneIndex], reducedMotion, fade);
+    },
     fadeOut(ms: number) {
       try {
-        const d = reducedMotion ? Math.min(ms, 80) : ms;
-        layer.style.transitionDuration = `${Math.max(0, d)}ms`;
+        // 就绪/硬上限终止走当前画面退出动画，时长钳制 ≤400ms 开始消失，硬上限不被拖延
+        const scene = scenes[sceneIndex];
+        const d = Math.min(ms, effectiveExitMs(scene, reducedMotion, fade));
+        const anim = scene ? effectiveExitAnim(scene.exitAnim, reducedMotion) : "fade";
+        layer.style.transition = `opacity ${Math.max(0, d)}ms ease-out,transform ${Math.max(0, d)}ms ease-out,filter ${Math.max(0, d)}ms ease-out`;
         progressEl?.classList.add("done");
         layer.classList.add("fading");
+        if (anim === "slide-down") layer.style.transform = "translateY(36px)";
+        else if (anim === "zoom") layer.style.transform = "scale(.94)";
       } catch { /* ignore */ }
     },
     destroy() {
       if (destroyed) return; destroyed = true;
-      elements.destroy();
+      if (sceneTimer) clearTimeout(sceneTimer);
+      for (const l of sceneLayers) { l.handle.destroy(); try { l.host.remove(); } catch { /* ignore */ } }
+      sceneLayers.length = 0;
       try { host.remove(); } catch { /* ignore */ }
     },
     setOnAssetFailed(cb) { onAssetFailed = cb; },

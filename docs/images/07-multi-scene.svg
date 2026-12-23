@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+<rect width="960" height="600" fill="#f5f5f7"/>
+
+<text x="60" y="70" font-size="24" font-weight="600" fill="#1d1d1f">多画面场景 · 顺序循环 · 交叉淡化</text>
+<text x="60" y="104" font-size="14" fill="#6e6e73">schema v3：每画面独立元素/时长/进出动画；顺序循环 / 只播第一画面 / 播完停</text>
+<defs><radialGradient id="pv3" cx="50%" cy="20%" r="120%"><stop offset="0" stop-color="#2c2c34"/><stop offset=".55" stop-color="#141419"/><stop offset="1" stop-color="#0b0b0f"/></radialGradient></defs>
+
+<rect x="70" y="150" width="260" height="170" rx="18" fill="url(#pv3)"/>
+<rect x="125" y="262" width="150" height="32" rx="16" fill="rgba(255,255,255,.14)" stroke="rgba(255,255,255,.25)"/>
+<text x="200" y="283" font-size="13" fill="#f5f5f7" text-anchor="middle">画面 1</text>
+<text x="200" y="356" font-size="14" fill="#1d1d1f" text-anchor="middle">淡入 → 淡出</text>
+<text x="200" y="380" font-size="12" fill="#6e6e73" text-anchor="middle">独立元素 · 独立时长</text><text x="345" y="245" font-size="26" fill="#0071e3" text-anchor="middle">→</text>
+<rect x="360" y="150" width="260" height="170" rx="18" fill="url(#pv3)"/>
+<rect x="415" y="262" width="150" height="32" rx="16" fill="rgba(255,255,255,.14)" stroke="rgba(255,255,255,.25)"/>
+<text x="490" y="283" font-size="13" fill="#f5f5f7" text-anchor="middle">画面 2</text>
+<text x="490" y="356" font-size="14" fill="#1d1d1f" text-anchor="middle">上滑 → 下滑</text>
+<text x="490" y="380" font-size="12" fill="#6e6e73" text-anchor="middle">独立元素 · 独立时长</text><text x="635" y="245" font-size="26" fill="#0071e3" text-anchor="middle">→</text>
+<rect x="650" y="150" width="260" height="170" rx="18" fill="url(#pv3)"/>
+<rect x="705" y="262" width="150" height="32" rx="16" fill="rgba(255,255,255,.14)" stroke="rgba(255,255,255,.25)"/>
+<text x="780" y="283" font-size="13" fill="#f5f5f7" text-anchor="middle">画面 3</text>
+<text x="780" y="356" font-size="14" fill="#1d1d1f" text-anchor="middle">模糊浮现 → 缩放</text>
+<text x="780" y="380" font-size="12" fill="#6e6e73" text-anchor="middle">独立元素 · 独立时长</text>
+<rect x="70" y="430" width="820" height="64" rx="16" fill="#ffffff" stroke="#e8e8ed"/>
+<text x="100" y="468" font-size="14" fill="#1d1d1f">就绪终止走退出动画，钳制 400ms 内消失，硬上限不被拖延；减少动态时降为淡入淡出</text>
+
+<text x="900" y="572" font-size="15" fill="#8e8e93" text-anchor="end">示意图 Illustration</text>
+</svg>

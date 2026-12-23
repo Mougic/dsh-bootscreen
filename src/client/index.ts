@@ -3,7 +3,7 @@
 // P0-2：入口 + 快捷键在展示判定前安装，配置损坏/禁用也能进设置自救。
 // P0-5：日志节流（同事件 10s 合并）、探活失败只记首次 + 状态变化。
 // P0-6：visibilitychange 终止记 hidden-skip，不计熔断。
-import { defaultConfig, validateConfig, type BootConfig } from "../core/config.ts";
+import { degradeConfigForSnapshot, defaultConfig, validateConfig, type BootConfig } from "../core/config.ts";
 import { BootStateMachine, type TerminateReason } from "../core/state-machine.ts";
 import { ReadinessMerger, readyDelayMs } from "../core/readiness.ts";
 import { shouldAutoSafe } from "../core/log.ts";
@@ -65,7 +65,26 @@ function readSnapshot(): Snapshot | "corrupt" | null {
   } catch { return "corrupt"; }
 }
 function writeSnapshot(s: Snapshot) {
-  try { localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(s)); } catch { /* ignore */ }
+  try {
+    // 快照体积上限：超限降级只保留第一画面首帧，仍超限放弃快照（下次走 host 配置）
+    const degraded = degradeConfigForSnapshot(s.config);
+    if (!degraded) { localStorage.removeItem(SNAPSHOT_KEY); return; }
+    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify({ ...s, config: degraded }));
+  } catch { /* ignore */ }
+}
+
+/** 首帧素材预载（本地优先）：第一画面本地图片/动图提前解码，网络素材不抢跑。 */
+export function preloadFirstSceneAssets(cfg: BootConfig): number {
+  let n = 0;
+  try {
+    for (const e of cfg.scenes?.[0]?.elements ?? []) {
+      if (e.source !== "local" || !e.ref || (e.kind !== "image" && e.kind !== "animated")) continue;
+      const img = new Image();
+      img.src = `/bootscreen/asset?id=${encodeURIComponent(e.ref)}`;
+      n += 1;
+    }
+  } catch { /* 预载失败不影响展示 */ }
+  return n;
 }
 function recordOutcome(reason: string) {
   try {
@@ -115,6 +134,7 @@ async function fetchHostConfig(timeoutMs: number): Promise<Snapshot | null> {
 }
 
 export function apply(ctx: any) {
+  const applyStartedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
   if (typeof document === "undefined" || !document.body) return null;
   const disposers: Array<() => void> = [];
 
@@ -130,6 +150,7 @@ export function apply(ctx: any) {
   let hostSettings: HostSettingsHandle | null = null;
   let entryBtn: HTMLButtonElement | null = null;
   let previewStop: (() => void) | null = null;
+  let firstFrameMs: number | null = null; // client 执行→天幕可见量测（诊断页展示）
 
   // 悬浮入口默认不显示：官方子按钮 + Alt+Shift+B 为主入口；always=设置开启，auto=注入失败才回退
   const entryMode = (): "auto" | "always" | "never" => currentConfig.entryMode ?? "never";
@@ -342,6 +363,9 @@ export function apply(ctx: any) {
         safetyMode,
         configInvalid,
         entryStatus,
+        firstFrameMs,
+        immediately: true, // v0.4 真机试验：package.json dsh.client.immediately=true，异常改回 false 回退
+        sceneCount: currentConfig.scenes?.length ?? 1,
       };
     },
     async clearCache() {
@@ -424,9 +448,11 @@ export function apply(ctx: any) {
         destroyAll();
         return;
       }
-      try { overlay?.fadeOut(cfg.timing.fadeOutMs); } catch { /* ignore */ }
+      // 就绪/硬上限终止走当前画面退出动画，钳制 ≤400ms，硬上限不被动画拖延
+      const exitMs = overlay?.exitDurationMs() ?? cfg.timing.fadeOutMs;
+      try { overlay?.fadeOut(exitMs); } catch { /* ignore */ }
       // 淡出双保险：动画时长 + 200ms 兜底强制销毁
-      later(() => { sm.dispatch("fade-timeout"); destroyAll(); }, cfg.timing.fadeOutMs + 200);
+      later(() => { sm.dispatch("fade-timeout"); destroyAll(); }, exitMs + 200);
     };
     const ready = () => {
       const delay = preview ? 0 : readyDelayMs(shownMs(), cfg.timing.minShowMs);
@@ -436,8 +462,12 @@ export function apply(ctx: any) {
 
     try {
       sm.dispatch("start");
+      if (!preview) preloadFirstSceneAssets(cfg);
       overlay = createOverlay(cfg, safeMode, { preview });
       document.body.appendChild(overlay.host);
+      if (!preview && firstFrameMs === null) {
+        firstFrameMs = Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - applyStartedAt);
+      }
       overlayCounted = true; overlayActive += 1; updateEntryVisibility();
       overlay.setOnAssetFailed(() => logEvent("asset-failed", { code: "degraded" }));
       logEvent(preview ? "preview-show" : "show", { mode: safeMode ? "safe" : "enabled" });

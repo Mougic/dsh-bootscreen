@@ -2,7 +2,7 @@
 // 禁用时仍注册 config/probe（client 需获知禁用决定，且设置页要能重新启用）；
 // 这是对架构「禁用不注册」的保守修正：不注册则 client 无法区分禁用与宿主未就绪。
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { defaultConfig, importConfig, isAllowedNetworkRef, validateConfig } from "../core/config.ts";
+import { allElements, defaultConfig, importConfig, isAllowedNetworkRef, validateConfig } from "../core/config.ts";
 import { parseSafety } from "../core/safety.ts";
 import { ASSET_LIMITS } from "../core/assets.ts";
 import { VERSION } from "../core/version.ts";
@@ -235,7 +235,7 @@ export function createHandlers(options: HandlerOptions = {}) {
             // 未指定保留集：按当前配置引用推导（本地播放条目 + 背景音乐）
             keepIds = [...new Set([
               ...loaded.config.playlist.filter((i) => i.source === "local").map((i) => i.ref),
-              ...loaded.config.elements.filter((e) => e.source === "local" && e.ref).map((e) => e.ref as string),
+              ...allElements(loaded.config).filter((e) => e.source === "local" && e.ref).map((e) => e.ref as string),
             ])];
             if (loaded.config.audio.bgm.ref) keepIds.push(loaded.config.audio.bgm.ref);
           } else if (Array.isArray(payload.keepIds) && payload.keepIds.every((k: unknown) => typeof k === "string")) {
@@ -297,7 +297,7 @@ export function createHandlers(options: HandlerOptions = {}) {
           enabled: cfg.enabled, safeMode: cfg.safeMode, language: cfg.language,
           entryMode: cfg.entryMode, showSettingsEntry: cfg.showSettingsEntry,
           faviconSync: cfg.faviconSync, invalid: loaded.invalid, exists: loaded.exists,
-          elements: { total: cfg.elements.length },
+          elements: { total: allElements(cfg).length }, scenes: { total: cfg.scenes?.length ?? 1 },
           playlist: {
             total: cfg.playlist.length,
             local: cfg.playlist.filter((i) => i.source === "local").length,

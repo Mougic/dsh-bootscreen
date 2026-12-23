@@ -16,7 +16,7 @@ function rng(seed: number) { let s = seed; return () => { s = (s * 1103515245 + 
 
 test("默认悬浮关 + 默认元素静音：entryMode never、声音元素默认关/音量0", () => {
   const d = defaultConfig();
-  assert.equal(d.schemaVersion, 2);
+  assert.equal(d.schemaVersion, 3);
   assert.equal(d.entryMode, "never");
   assert.equal(d.showSettingsEntry, false);
   assert.equal(d.elements.length, 1);
@@ -40,7 +40,7 @@ test("v1 迁移：播放列表→sequence 元素、文字→text 元素、BGM→
   });
   assert.equal(v.ok, true, v.errors.join(","));
   const c = v.config;
-  assert.equal(c.schemaVersion, 2);
+  assert.equal(c.schemaVersion, 3);
   assert.equal(c.entryMode, "never"); // 旧默认 auto 迁移为关
   const kinds = c.elements.map((e) => e.kind);
   assert.deepEqual(kinds, ["video", "animated", "audio", "text"]);
@@ -73,7 +73,7 @@ test("迁移属性：随机 v1 配置迁移后元素合法、静音默认不破�
     const v = validateConfig(input);
     assert.equal(v.ok, true, v.errors.join(","));
     const c = v.config;
-    assert.ok(c.elements.length >= 1 && c.elements.length <= 50);
+    assert.ok(c.elements.length >= 1 && c.elements.length <= 100);
     for (const e of c.elements) {
       assert.ok(e.x >= 0 && e.x <= 100 && e.y >= 0 && e.y <= 100);
       assert.ok(e.w >= 2 && e.w <= 100 && e.h >= 2 && e.h <= 100);
@@ -84,16 +84,16 @@ test("迁移属性：随机 v1 配置迁移后元素合法、静音默认不破�
         assert.equal(e.soundEnabled, false); assert.equal(e.volume, 0);
       }
     }
-    // 导出 v2 再导入：元素不漂移（幂等）
+    // 导出 v3 再导入：元素不漂移（幂等）
     const back = importConfig(exportConfig(c));
     assert.equal(back.ok, true);
     assert.deepEqual(back.config.elements, c.elements);
   }
 });
 
-test("元素钳制属性：随机越界数值全部钳回合法域，id 去重，上限 50", () => {
+test("元素钳制属性：随机越界数值全部钳回合法域，id 去重，总上限 100", () => {
   const rand = rng(99);
-  const elements = Array.from({ length: 80 }, (_, i) => ({
+  const elements = Array.from({ length: 120 }, (_, i) => ({
     id: "dup", kind: "text", content: "x",
     x: (rand() - 0.5) * 400, y: (rand() - 0.5) * 400,
     w: rand() * 300 - 50, h: rand() * 300 - 50,
@@ -103,8 +103,8 @@ test("元素钳制属性：随机越界数值全部钳回合法域，id 去重�
   }));
   const v = validateConfig({ schemaVersion: 2, elements });
   assert.equal(v.ok, true, v.errors.join(","));
-  assert.equal(v.config.elements.length, 50);
-  assert.equal(new Set(v.config.elements.map((e) => e.id)).size, 50);
+  assert.equal(v.config.elements.length, 100);
+  assert.equal(new Set(v.config.elements.map((e) => e.id)).size, 100);
   for (const e of v.config.elements) {
     assert.ok(e.x >= 0 && e.x <= 100 && e.y >= 0 && e.y <= 100);
     assert.ok(e.w >= 2 && e.w <= 100 && e.h >= 2 && e.h <= 100);
@@ -203,7 +203,7 @@ test("六项落点静态回归：预览共用渲染/类目钻入/拖动旋转缩
   // 共用渲染器：预览与启动层同一 renderElements
   assert.ok(overlay.includes("export function renderElements"));
   assert.ok(settings.includes("renderElements(previewCanvas"));
-  assert.ok(overlay.includes("renderElements(stageHost"));
+  assert.ok(overlay.includes("renderElements(host"));
   // 首帧同步：createOverlay 内同步渲染，不用 setTimeout 延迟填充元素
   assert.ok(!overlay.includes("setTimeout(() => { try { playNext()"));
   assert.ok(overlay.includes("首帧"));

@@ -1,20 +1,25 @@
-// config.ts — 配置 schema v2（元素模型）、默认值、校验/钳制、旧配置迁移、导入导出（纯逻辑）
-// v2 元素模型：elements 为权威展示模型（文字/图片/动图/视频/声音同屏组合）；
-// playlist/text/audio.bgm/display.fit 保留为兼容派生字段（旧 client/host 诊断/清孤儿仍可读），
-// 由 elements 派生回写。v1（无 elements）自动迁移：播放列表→sequence 媒体元素（逐条轮播语义不变）、
-// 文字→text 元素（位置预设→x/y）、背景音乐→audio 元素。导入 v1/v2 均可，导出恒 v2。
+// config.ts — 配置 schema v3（多画面场景模型）、默认值、校验/钳制、旧配置迁移、导入导出（纯逻辑）
+// v3 场景模型：scenes[{id,name,durationMs,enterAnim,exitAnim,enterMs,exitMs,elements}] 为权威展示模型，
+// 每画面独立元素/时长/进出动画，顺序循环/单场景/播完停（scenePlayMode）。
+// elements 保留为 scenes[0].elements 的同引用镜像（旧 client/host 诊断/清孤儿仍可读）；
+// playlist/text/audio.bgm/display.fit 为兼容派生字段，由第一画面元素派生回写。
+// v2（单画布 elements）自动迁移为单场景；v1（无 elements）先迁元素再成单场景：
+// 播放列表→sequence 媒体元素、文字→text 元素、背景音乐→audio 元素。导入 v1/v2/v3 均可，导出恒 v3。
 export type LoopMode = "list" | "single" | "once";
 export type Language = "zh-CN" | "en";
 /** 悬浮入口档位：never=默认不显示（官方「天幕」子按钮 + Alt+Shift+B 为主入口）；
  *  always=悬浮按钮常显（设置里开启）；auto=官方子按钮注入失败时才回退显示（v2 显式保留）。 */
 export type EntryMode = "auto" | "always" | "never";
+/** 文字位置九宫格预设（v0.4 起补 middle-left/middle-right，旧 7 预设全部保留兼容）。 */
 export type TextPosition =
   | "top-left" | "top-center" | "top-right"
-  | "center"
+  | "middle-left" | "center" | "middle-right"
   | "bottom-left" | "bottom-center" | "bottom-right";
 export type TextAlign = "left" | "center" | "right";
 export const TEXT_POSITIONS: readonly TextPosition[] = [
-  "top-left", "top-center", "top-right", "center", "bottom-left", "bottom-center", "bottom-right",
+  "top-left", "top-center", "top-right",
+  "middle-left", "center", "middle-right",
+  "bottom-left", "bottom-center", "bottom-right",
 ];
 export const TEXT_ALIGNS: readonly TextAlign[] = ["left", "center", "right"];
 /** 素材填充：cover 裁切铺满 / contain 完整显示 / blur 完整显示+模糊垫底（图片）。 */
@@ -67,10 +72,69 @@ export interface BootElement {
   soundEnabled: boolean;
   volume: number;
 }
-export const MAX_ELEMENTS = 50;
+export const MAX_ELEMENTS = 100; // 单画面元素上限
+export const MAX_SCENES = 10;
+export const MAX_TOTAL_ELEMENTS = 100; // 全部画面元素总上限（钳制防卡死）
+
+/** 画面级进入动画预设（v0.4，元素级动画列 v0.5）。 */
+export type EnterAnim = "none" | "fade" | "slide-up" | "zoom" | "blur";
+export const ENTER_ANIMS: readonly EnterAnim[] = ["none", "fade", "slide-up", "zoom", "blur"];
+/** 画面级退出动画预设。 */
+export type ExitAnim = "none" | "fade" | "slide-down" | "zoom";
+export const EXIT_ANIMS: readonly ExitAnim[] = ["none", "fade", "slide-down", "zoom"];
+/** 多画面播放方式：loop 顺序循环 / single 只播第一画面 / once 播完停在最后一画面。 */
+export type ScenePlayMode = "loop" | "single" | "once";
+export const SCENE_PLAY_MODES: readonly ScenePlayMode[] = ["loop", "single", "once"];
+
+export interface BootScene {
+  id: string;
+  name: string;
+  /** 本画面停留时长（毫秒），独立于元素轮播时长。 */
+  durationMs: number;
+  enterAnim: EnterAnim;
+  exitAnim: ExitAnim;
+  /** 进入/退出动画时长 0–1000ms，ease-out。 */
+  enterMs: number;
+  exitMs: number;
+  elements: BootElement[];
+}
+
+export function makeScene(over: Partial<BootScene> = {}): BootScene {
+  return {
+    id: "scene-1", name: "画面 1", durationMs: 4000,
+    enterAnim: "fade", exitAnim: "fade", enterMs: 300, exitMs: 320,
+    elements: [makeTextElement()],
+    ...over,
+  };
+}
+
+/** 纯函数：下一画面索引。loop 循环、once 播完停（-1）、single 不推进（-1）。 */
+export function nextSceneIndex(current: number, count: number, mode: ScenePlayMode): number {
+  if (count <= 1 || mode === "single") return -1;
+  if (current + 1 < count) return current + 1;
+  return mode === "loop" ? 0 : -1;
+}
+
+/** 纯函数：就绪/硬上限终止时退出动画实际时长——钳制 ≤400ms 开始并完成消失，
+ *  硬上限不被动画拖延；reduced-motion 降为短淡出。 */
+export function effectiveExitMs(scene: Pick<BootScene, "exitAnim" | "exitMs"> | null | undefined,
+  reducedMotion = false, fallbackMs = 320): number {
+  if (reducedMotion) return 80;
+  if (!scene) return Math.min(400, Math.max(0, fallbackMs));
+  if (scene.exitAnim === "none") return 0;
+  return Math.min(400, Math.max(0, scene.exitMs));
+}
+
+/** 纯函数：reduced-motion 时进出动画一律降为淡入淡出。 */
+export function effectiveEnterAnim(anim: EnterAnim, reducedMotion: boolean): EnterAnim {
+  return reducedMotion && anim !== "none" ? "fade" : anim;
+}
+export function effectiveExitAnim(anim: ExitAnim, reducedMotion: boolean): ExitAnim {
+  return reducedMotion && anim !== "none" ? "fade" : anim;
+}
 
 export interface BootConfig {
-  schemaVersion: 2;
+  schemaVersion: 3;
   enabled: boolean;
   safeMode: boolean;
   language: Language;
@@ -79,6 +143,9 @@ export interface BootConfig {
   showSettingsEntry: boolean;
   faviconSync: boolean;
   timing: { fallbackMs: number; hardLimitMs: number; minShowMs: number; fadeOutMs: number };
+  /** 多画面（权威）；elements 为 scenes[0].elements 同引用镜像。 */
+  scenes: BootScene[];
+  scenePlayMode: ScenePlayMode;
   elements: BootElement[];
   playlist: PlaylistItem[];
   loop: LoopMode;
@@ -95,7 +162,9 @@ export function textPositionToXY(position: string): { x: number; y: number } {
     case "top-left": return { x: 18, y: 12 };
     case "top-center": return { x: 50, y: 12 };
     case "top-right": return { x: 82, y: 12 };
-    case "center": return { x: 50, y: 58 };
+    case "middle-left": return { x: 18, y: 50 };
+    case "middle-right": return { x: 82, y: 50 };
+    case "center": return { x: 50, y: 50 };
     case "bottom-left": return { x: 18, y: 88 };
     case "bottom-right": return { x: 82, y: 88 };
     case "bottom-center":
@@ -135,7 +204,7 @@ export function makeMediaElement(
 }
 
 export const DEFAULT_CONFIG: BootConfig = {
-  schemaVersion: 2,
+  schemaVersion: 3,
   enabled: true,
   safeMode: false,
   language: "zh-CN",
@@ -143,7 +212,9 @@ export const DEFAULT_CONFIG: BootConfig = {
   showSettingsEntry: false,
   faviconSync: false,
   timing: { fallbackMs: 4000, hardLimitMs: 8000, minShowMs: 600, fadeOutMs: 320 },
-  elements: [makeTextElement()],
+  scenes: [makeScene()],
+  scenePlayMode: "loop",
+  elements: [], // defaultConfig() 内与 scenes[0].elements 同引用对齐
   playlist: [],
   loop: "list",
   audio: { volume: 0, videoSound: false, bgm: { enabled: false, ref: null, volume: 0 } },
@@ -154,7 +225,25 @@ export const DEFAULT_CONFIG: BootConfig = {
 };
 
 export function defaultConfig(): BootConfig {
-  return JSON.parse(JSON.stringify(DEFAULT_CONFIG)) as BootConfig;
+  const cfg = JSON.parse(JSON.stringify(DEFAULT_CONFIG)) as BootConfig;
+  cfg.elements = cfg.scenes[0].elements; // 镜像同引用：改一处两处一致
+  return cfg;
+}
+
+/** 全部画面元素（清孤儿/诊断/上限统计用）。 */
+export function allElements(cfg: BootConfig): BootElement[] {
+  return (cfg.scenes ?? []).flatMap((s) => s.elements ?? []);
+}
+
+/** 快照体积上限（字节，JSON 长度近似）：超限降级只保留第一画面首帧，仍超限放弃快照。 */
+export const SNAPSHOT_MAX_BYTES = 256 * 1024;
+export function degradeConfigForSnapshot(cfg: BootConfig, maxBytes = SNAPSHOT_MAX_BYTES): BootConfig | null {
+  const size = (c: BootConfig) => JSON.stringify(c).length;
+  if (size(cfg) <= maxBytes) return cfg;
+  const first = cfg.scenes?.[0];
+  if (!first) return null;
+  const degraded: BootConfig = { ...cfg, scenes: [first], elements: first.elements };
+  return size(degraded) <= maxBytes ? degraded : null;
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -206,8 +295,12 @@ export function migrateLegacyToElements(cfg: BootConfig): BootElement[] {
   return els;
 }
 
-/** elements → 兼容派生字段（playlist/text/bgm/display.fit/showSettingsEntry）原地回写。 */
+/** elements → 兼容派生字段（playlist/text/bgm/display.fit/showSettingsEntry）原地回写。
+ *  派生源为第一画面；若 cfg.elements 被整体赋新数组（旧代码直改），先同步回第一画面。 */
 export function deriveLegacyFromElements(cfg: BootConfig): BootConfig {
+  if (!cfg.scenes?.length) cfg.scenes = [makeScene({ elements: cfg.elements ?? [] })];
+  if (cfg.elements && cfg.elements !== cfg.scenes[0].elements) cfg.scenes[0].elements = cfg.elements;
+  cfg.elements = cfg.scenes[0].elements;
   cfg.playlist = cfg.elements
     .filter((e) => e.playback === "sequence" && e.kind !== "text" && e.kind !== "audio" && e.ref)
     .map((e) => ({
@@ -297,6 +390,8 @@ function applyLegacyDiffs(cfg: BootConfig, input: Record<string, unknown>): void
   if (isObj(input.display) && cfg.display.fit !== before.display.fit) {
     cfg.elements.forEach((e) => { if (e.kind !== "text" && e.kind !== "audio") e.fit = cfg.display.fit; });
   }
+  // 旧字段直改只作用于第一画面（兼容语义），同步镜像
+  if (cfg.scenes?.length) cfg.scenes[0].elements = cfg.elements;
 }
 
 export interface ValidateResult { ok: boolean; config: BootConfig; errors: string[] }
@@ -359,7 +454,8 @@ function validateElement(raw: unknown, i: number, errors: string[]): BootElement
 }
 
 /** 校验并归一化。未知字段忽略；数值钳制；类型错误记 errors 且 ok=false（导入时整份拒绝）。
- *  schemaVersion 1/缺省（旧配置）自动迁移元素；2 以 elements 为权威、兼容字段派生回写。 */
+ *  schemaVersion 1/缺省迁移元素成单场景；2 单画布 elements 迁移为单场景；
+ *  3 以 scenes 为权威（elements 镜像忽略）、兼容字段由第一画面派生回写。 */
 export function validateConfig(input: unknown): ValidateResult {
   const errors: string[] = [];
   const cfg = defaultConfig();
@@ -379,8 +475,9 @@ export function validateConfig(input: unknown): ValidateResult {
   };
 
   const schemaIn = input.schemaVersion;
-  if (schemaIn !== undefined && schemaIn !== 1 && schemaIn !== 2) errors.push("schemaVersion:unsupported");
-  const isLegacy = schemaIn !== 2;
+  if (schemaIn !== undefined && schemaIn !== 1 && schemaIn !== 2 && schemaIn !== 3)
+    errors.push("schemaVersion:unsupported");
+  const isLegacy = schemaIn !== 2 && schemaIn !== 3;
   bool("enabled", input.enabled, (b) => (cfg.enabled = b));
   bool("safeMode", input.safeMode, (b) => (cfg.safeMode = b));
   if (input.language !== undefined) {
@@ -450,6 +547,11 @@ export function validateConfig(input: unknown): ValidateResult {
     if (input.loop === "list" || input.loop === "single" || input.loop === "once") cfg.loop = input.loop;
     else errors.push("loop:invalid");
   }
+  if (input.scenePlayMode !== undefined) {
+    if ((SCENE_PLAY_MODES as readonly string[]).includes(input.scenePlayMode as string))
+      cfg.scenePlayMode = input.scenePlayMode as ScenePlayMode;
+    else errors.push("scenePlayMode:invalid");
+  }
   if (input.audio !== undefined) {
     if (!isObj(input.audio)) errors.push("audio:not-object");
     else {
@@ -505,24 +607,68 @@ export function validateConfig(input: unknown): ValidateResult {
     } else if (input.readiness.domSelectors !== undefined) errors.push("readiness.domSelectors:not-array");
   } else if (input.readiness !== undefined) errors.push("readiness:not-object");
 
-  // 元素：v2 给了 elements 以其为权威；否则由旧字段迁移生成（旧配置自动升级）。
-  if (input.elements !== undefined) {
+  // 画面/元素：v3 给了 scenes 以其为权威；v2 elements 迁移单场景；否则旧字段迁移（自动升级）。
+  // 上限钳制：场景 ≤10、总元素 ≤100（超出截断不报错，防卡死）；元素 id 全局去重。
+  const seenEl = new Set<string>();
+  let totalEls = 0;
+  const takeElements = (rawList: unknown[], label: string): BootElement[] => {
+    const out: BootElement[] = [];
+    rawList.forEach((raw, i) => {
+      if (totalEls >= MAX_TOTAL_ELEMENTS || out.length >= MAX_ELEMENTS) return;
+      const el = validateElement(raw, i, errors);
+      if (!el) return;
+      if (seenEl.has(el.id)) el.id = `${el.id}-${label}${i}`.slice(0, 80);
+      seenEl.add(el.id);
+      totalEls += 1;
+      out.push(el);
+    });
+    return out;
+  };
+  if (input.scenes !== undefined) {
+    if (!Array.isArray(input.scenes)) errors.push("scenes:not-array");
+    else {
+      const seenScene = new Set<string>();
+      cfg.scenes = [];
+      input.scenes.slice(0, MAX_SCENES).forEach((raw, i) => {
+        if (!isObj(raw)) { errors.push(`scenes[${i}]:not-object`); return; }
+        let id = typeof raw.id === "string" && raw.id ? raw.id.slice(0, 80) : `scene-${i + 1}`;
+        if (seenScene.has(id)) id = `${id}-${i}`.slice(0, 80);
+        seenScene.add(id);
+        const enterAnim = (ENTER_ANIMS as readonly string[]).includes(raw.enterAnim as string)
+          ? raw.enterAnim as EnterAnim : "fade";
+        if (raw.enterAnim !== undefined && enterAnim !== raw.enterAnim) errors.push(`scenes[${i}].enterAnim:invalid`);
+        const exitAnim = (EXIT_ANIMS as readonly string[]).includes(raw.exitAnim as string)
+          ? raw.exitAnim as ExitAnim : "fade";
+        if (raw.exitAnim !== undefined && exitAnim !== raw.exitAnim) errors.push(`scenes[${i}].exitAnim:invalid`);
+        if (raw.elements !== undefined && !Array.isArray(raw.elements)) errors.push(`scenes[${i}].elements:not-array`);
+        cfg.scenes.push({
+          id,
+          name: typeof raw.name === "string" && raw.name ? raw.name.slice(0, 40) : `画面 ${i + 1}`,
+          durationMs: Math.round(clamp(numOr(raw.durationMs, 4000), 500, 60000)),
+          enterAnim, exitAnim,
+          enterMs: Math.round(clamp(numOr(raw.enterMs, 300), 0, 1000)),
+          exitMs: Math.round(clamp(numOr(raw.exitMs, cfg.timing.fadeOutMs), 0, 1000)),
+          elements: Array.isArray(raw.elements) ? takeElements(raw.elements, `s${i}-`) : [],
+        });
+      });
+      if (!cfg.scenes.length) cfg.scenes = [makeScene({ elements: [] })];
+    }
+    cfg.elements = cfg.scenes[0].elements;
+    applyLegacyDiffs(cfg, input);
+  } else if (input.elements !== undefined) {
     if (!Array.isArray(input.elements)) errors.push("elements:not-array");
     else {
-      const seen = new Set<string>();
-      cfg.elements = [];
-      input.elements.slice(0, MAX_ELEMENTS).forEach((raw, i) => {
-        const el = validateElement(raw, i, errors);
-        if (!el) return;
-        if (seen.has(el.id)) el.id = `${el.id}-${i}`.slice(0, 80);
-        seen.add(el.id);
-        cfg.elements.push(el);
-      });
+      const els = takeElements(input.elements, "");
+      cfg.scenes = [makeScene({ elements: els, exitMs: cfg.timing.fadeOutMs })];
+      cfg.elements = els;
     }
+    applyLegacyDiffs(cfg, input);
   } else {
-    cfg.elements = migrateLegacyToElements(cfg);
+    const els = migrateLegacyToElements(cfg);
+    cfg.scenes = [makeScene({ elements: els, exitMs: cfg.timing.fadeOutMs })];
+    cfg.elements = els;
   }
-  if (input.elements !== undefined) applyLegacyDiffs(cfg, input);
+  cfg.elements = cfg.scenes[0].elements;
   deriveLegacyFromElements(cfg);
   return { ok: errors.length === 0, config: cfg, errors };
 }
