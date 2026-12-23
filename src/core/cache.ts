@@ -110,3 +110,21 @@ export function upsertCacheEntry(
 export function touchCacheEntry(entries: readonly CacheEntry[], urlHash: string, now: number): CacheEntry[] {
   return entries.map((e) => (e.urlHash === urlHash ? { ...e, lastUsed: now } : e));
 }
+
+/** 触碰落盘节流窗口：同条目 60s 内只写一次 index（LRU 精度让位于 IO）。 */
+export const CACHE_TOUCH_THROTTLE_MS = 60_000;
+
+/**
+ * 是否该把这次命中触碰落盘：距上次落盘 lastUsed 不足窗口则跳过写 index。
+ * 因跳过时磁盘 lastUsed 不变，窗口到期后的下一次命中必然触发写——
+ * 每条目落盘频率被硬钳在 1 次/窗口，LRU 排序最多滞后一个窗口。
+ */
+export function shouldPersistTouch(
+  entry: Pick<CacheEntry, "lastUsed">,
+  now: number,
+  windowMs = CACHE_TOUCH_THROTTLE_MS,
+): boolean {
+  if (!Number.isFinite(now)) return false;
+  if (!Number.isFinite(entry.lastUsed) || entry.lastUsed <= 0) return true;
+  return now - entry.lastUsed >= windowMs;
+}

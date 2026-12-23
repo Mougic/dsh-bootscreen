@@ -19,7 +19,41 @@ const SNAPSHOT_KEY = "dsh-bootscreen:snapshot";
 const OUTCOMES_KEY = "dsh-bootscreen:outcomes";
 const ENTRY_POS_KEY = "dsh-bootscreen:entry-pos";
 
-interface Snapshot { config: BootConfig; safetyMode: string; invalid: boolean }
+export interface Snapshot { config: BootConfig; safetyMode: string; invalid: boolean }
+
+/* A1 快照先展示决策（纯函数）：有可用快照立即展示不等 host；损坏/禁用/无快照不抢跑。
+   防禁用闪烁：每次保存/host 拉取都写快照，正常禁用已在快照里、不会展示；
+   仅「外部改 env/配置后首次启动」可能闪 <250ms，host 决定回来立即撤层（取舍见 README）。 */
+export interface ShowDecision { show: boolean; safeMode: boolean; reason: string }
+export function snapshotShowDecision(
+  snap: Snapshot | null, corrupt: boolean, autoSafe: boolean,
+): ShowDecision {
+  if (corrupt) return { show: false, safeMode: false, reason: "snapshot-corrupt" };
+  if (!snap) return { show: false, safeMode: false, reason: "no-snapshot" };
+  if (snap.invalid) return { show: false, safeMode: false, reason: "config-invalid" };
+  if (snap.safetyMode === "disabled" || !snap.config.enabled)
+    return { show: false, safeMode: false, reason: "disabled" };
+  return {
+    show: true,
+    safeMode: snap.safetyMode === "safe" || snap.config.safeMode || autoSafe,
+    reason: "snapshot",
+  };
+}
+
+export type HostCorrection =
+  | "keep" | "terminate-disabled" | "terminate-safe-escalation" | "show-now" | "stay-hidden";
+/** host 权威配置回来后如何修正已按快照展示的层（纯函数）。安全决定只收紧不放松本次展示。 */
+export function hostCorrection(
+  shown: { safeMode: boolean } | null, host: Snapshot,
+): HostCorrection {
+  const hostDisabled = host.invalid || host.safetyMode === "disabled" || !host.config.enabled;
+  if (hostDisabled) return shown ? "terminate-disabled" : "stay-hidden";
+  const hostSafe = host.safetyMode === "safe" || host.config.safeMode;
+  // 已按非安全模式展示（网络/音频可能已启动）而 host 要求安全：立即撤层，不带病继续
+  if (shown && hostSafe && !shown.safeMode) return "terminate-safe-escalation";
+  if (!shown) return "show-now";
+  return "keep"; // 配置细节差异本次不换层，下次启动用 host 新配置
+}
 function readSnapshot(): Snapshot | "corrupt" | null {
   try {
     const raw = localStorage.getItem(SNAPSHOT_KEY);
@@ -97,12 +131,13 @@ export function apply(ctx: any) {
   let entryBtn: HTMLButtonElement | null = null;
   let previewStop: (() => void) | null = null;
 
-  const entryMode = (): "auto" | "always" | "never" =>
-    currentConfig.entryMode ?? (currentConfig.showSettingsEntry ? "auto" : "never");
+  // 悬浮入口默认不显示：官方子按钮 + Alt+Shift+B 为主入口；always=设置开启，auto=注入失败才回退
+  const entryMode = (): "auto" | "always" | "never" => currentConfig.entryMode ?? "never";
+  let overlayActive = 0; // 启动/预览层展示期间隐藏悬浮入口图标（启动页不出现本程序图标）
   const updateEntryVisibility = () => {
     if (!entryBtn) return;
     const mode = entryMode();
-    const show = mode === "always" || (mode === "auto" && entryStatus !== "injected");
+    const show = overlayActive === 0 && (mode === "always" || (mode === "auto" && entryStatus !== "injected"));
     entryBtn.style.display = show ? "flex" : "none";
   };
 
@@ -275,11 +310,11 @@ export function apply(ctx: any) {
     },
     async upload(file) {
       try {
-        const res = await fetch("/bootscreen/asset", { method: "POST", body: await file.arrayBuffer() });
+        const res = await fetch("/bootscreen/asset", { method: "POST", body: file }); // File 直传，浏览器流式发送
         if (!res.ok) return null;
         const data = await res.json();
         const kind = data.asset.kind as "video" | "image" | "audio";
-        return { id: data.asset.id, kind };
+        return { id: data.asset.id, kind, animated: !!data.asset.animated };
       } catch { return null; }
     },
     preview(cfg) {
@@ -359,7 +394,7 @@ export function apply(ctx: any) {
 
   function runOverlay(
     cfg: BootConfig, safeMode: boolean, preview = false, onDone?: () => void,
-  ): () => void {
+  ): (reason?: TerminateReason) => void {
     const sm = new BootStateMachine();
     const startedAt = performance.now();
     const shownMs = () => performance.now() - startedAt;
@@ -369,8 +404,10 @@ export function apply(ctx: any) {
     const cleanups: Array<() => void> = [];
     const later = (fn: () => void, ms: number) => { const t = setTimeout(fn, ms); timers.push(t); return t; };
 
+    let overlayCounted = false;
     const destroyAll = () => {
       if (!sm.markDestroyed()) return;
+      if (overlayCounted) { overlayCounted = false; overlayActive = Math.max(0, overlayActive - 1); updateEntryVisibility(); }
       timers.forEach(clearTimeout);
       cleanups.forEach((fn) => { try { fn(); } catch { /* ignore */ } });
       try { overlay?.destroy(); } catch { /* ignore */ }
@@ -401,6 +438,7 @@ export function apply(ctx: any) {
       sm.dispatch("start");
       overlay = createOverlay(cfg, safeMode, { preview });
       document.body.appendChild(overlay.host);
+      overlayCounted = true; overlayActive += 1; updateEntryVisibility();
       overlay.setOnAssetFailed(() => logEvent("asset-failed", { code: "degraded" }));
       logEvent(preview ? "preview-show" : "show", { mode: safeMode ? "safe" : "enabled" });
       later(() => sm.dispatch("placeholder-timeout"), 800);
@@ -463,38 +501,62 @@ export function apply(ctx: any) {
       sm.terminate("circuit-break");
       destroyAll();
     }
-    return () => terminate(preview ? "preview-stop" : "user-skip");
+    return (reason?: TerminateReason) => terminate(reason ?? (preview ? "preview-stop" : "user-skip"));
   }
 
   // 展示判定（异步，不阻塞宿主）；入口已在判定前安装，损坏/禁用只跳过展示、不关自救通道
+  // A1：有可用快照立即展示（不等 host，省 250–400ms 覆盖窗口），host 配置回来只修正安全决定。
   void (async () => {
     try {
       if (initialSnapshot === "corrupt") logEvent("config-invalid", { code: "snapshot-corrupt" });
-      // 先问 host（短超时）拿权威配置与 env 安全决定；问不到用快照/默认
-      const hostSnap = await fetchHostConfig(initialSnapshot ? 250 : 400);
-      const snap = hostSnap ?? initialSnap;
-      if (hostSnap) writeSnapshot(hostSnap);
-      if (snap) {
-        currentConfig = snap.config;
-        safetyMode = snap.safetyMode;
-        configInvalid = snap.invalid;
-        updateEntryVisibility();
-        applyFavicon();
-        installHostEntry(); // 语言/配置以 host 为准重装子按钮文案
-      }
-      if (configInvalid) { logEvent("config-invalid", { code: "skip-show" }); return; }
-      const cfg = currentConfig;
       const autoSafe = shouldAutoSafe(recentOutcomes());
-      const safeMode = safetyMode === "safe" || cfg.safeMode || autoSafe;
       if (autoSafe) logEvent("auto-safe-mode", { code: "circuit-history" });
-      if (safetyMode === "disabled" || !cfg.enabled) {
-        logEvent("disabled", { source: safetyMode === "disabled" ? "env" : "config" });
+      const selectorsOf = (cfg: BootConfig) =>
+        cfg.readiness.domSelectors.length ? cfg.readiness.domSelectors : DEFAULT_SELECTORS;
+      const alreadyReady = (cfg: BootConfig) => domReadyNow(selectorsOf(cfg)) && domHasContent();
+
+      let shown: { safeMode: boolean; terminate: (r: TerminateReason) => void } | null = null;
+      const decision = snapshotShowDecision(initialSnap, initialSnapshot === "corrupt", autoSafe);
+      if (decision.show) {
+        if (alreadyReady(currentConfig)) logEvent("already-ready", { code: "skip" });
+        else shown = { safeMode: decision.safeMode, terminate: runOverlay(currentConfig, decision.safeMode) };
+      }
+
+      // host 权威配置与 env 安全决定（短超时）；问不到则维持快照决定（兜底/硬上限保护）
+      const hostSnap = await fetchHostConfig(initialSnapshot ? 250 : 400);
+      if (!hostSnap) {
+        if (!shown && !initialSnap && initialSnapshot !== "corrupt") {
+          // 无快照且 host 问不到（首次安装路由未就绪）：旧行为用默认配置展示
+          if (alreadyReady(currentConfig)) logEvent("already-ready", { code: "skip" });
+          else runOverlay(currentConfig, autoSafe || currentConfig.safeMode);
+        }
         return;
       }
-      // 界面已经就绪就不展示，避免闪一下
-      const selectors = cfg.readiness.domSelectors.length ? cfg.readiness.domSelectors : DEFAULT_SELECTORS;
-      if (domReadyNow(selectors) && domHasContent()) { logEvent("already-ready", { code: "skip" }); return; }
-      runOverlay(cfg, safeMode);
+      writeSnapshot(hostSnap);
+      currentConfig = hostSnap.config;
+      safetyMode = hostSnap.safetyMode;
+      configInvalid = hostSnap.invalid;
+      updateEntryVisibility();
+      applyFavicon();
+      installHostEntry(); // 语言/配置以 host 为准重装子按钮文案
+
+      const action = hostCorrection(shown, hostSnap);
+      if (action === "terminate-disabled") {
+        logEvent("disabled", { source: "host-correction" });
+        shown?.terminate("disabled"); // 立即撤层，不淡出
+      } else if (action === "terminate-safe-escalation") {
+        logEvent("auto-safe-mode", { code: "host-correction" });
+        shown?.terminate("disabled");
+      } else if (action === "show-now") {
+        const cfg = currentConfig;
+        const safeMode = safetyMode === "safe" || cfg.safeMode || autoSafe;
+        if (alreadyReady(cfg)) logEvent("already-ready", { code: "skip" });
+        else runOverlay(cfg, safeMode);
+      } else if (action === "stay-hidden") {
+        logEvent(configInvalid ? "config-invalid" : "disabled",
+          { code: configInvalid ? "skip-show" : safetyMode === "disabled" ? "env" : "config" });
+      }
+      // keep：本次继续按快照展示，配置细节差异下次启动生效
     } catch {
       logEvent("uncaught", { code: "circuit-break" }); // 熔断跳过，DSH 照常
     }

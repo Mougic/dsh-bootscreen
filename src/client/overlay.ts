@@ -1,10 +1,16 @@
-// overlay.ts — 无边框播放层（Shadow DOM 隔离，深色磨砂玻璃、大圆角、ease-out）
-// 先占位后填充：内置星幕图 + 文字立即出现，素材异步淡入；素材失败只展示文字层（降级不变）。
-// 网络条目走 host 缓存路由 /bootscreen/cache?url=（安全模式已被 playableItems 整表忽略）；
-// 背景音乐与门：bgm.enabled + ref + bgm.volume>0 + 非安全模式，默认全关静音；destroy 释放。
-import { isAudible, type BootConfig, type PlaylistItem } from "../core/config.ts";
-import { nextIndex, playableItems } from "../core/playlist.ts";
-import { canopyIconSvg } from "./icon.ts";
+// overlay.ts — 启动过渡层 + 共用元素渲染器（Shadow DOM 隔离，深色磨砂玻璃、大圆角、ease-out）
+// 所见即所得：设置页顶部预览画布与启动层共用 renderElements，同一元素布局/样式/裁剪逻辑。
+// 首帧落实：createOverlay 同步构建全部元素 DOM（文字内容、媒体 src、布局）后才挂载，
+// 快照配置的元素布局在第一帧即呈现，媒体异步解码淡入但占位与文字不等 host/不等定时器。
+// 启动层不显示本程序图标；网络元素走 host 缓存路由（安全模式整表忽略 network）；
+// 声音与门：元素开关+元素音量+（视频）原声总开关/总音量+非安全模式，默认全关静音。
+// 音视频裁剪为保守实现：播放时 seek 到 trimStart、到 trimEnd 停/推进/循环，不改源文件；
+// seek 精度受关键帧与解码器影响，非帧精确剪辑（设置页与 README 明示）。
+import {
+  isElementAudible, type BootConfig, type BootElement, type PlaylistItem,
+} from "../core/config.ts";
+import { nextIndex } from "../core/playlist.ts";
+import { renderTextTemplate } from "../core/text-template.ts";
 import { normalizeLang, t } from "./i18n.ts";
 
 export interface OverlayHandle {
@@ -16,29 +22,466 @@ export interface OverlayHandle {
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-/** 纯函数：文字位置 → CSS 定位（bottom-center / top-center / center / bottom-left）。 */
+/** 纯函数：文字位置预设 → CSS 定位（兼容旧调用；元素渲染以 x/y 为准）。 */
 export function textPositionCss(position: string): string {
   switch (position) {
+    case "top-left": return "left:24px;top:10%";
     case "top-center": return "left:50%;transform:translateX(-50%);top:10%";
+    case "top-right": return "right:24px;top:10%";
     case "center": return "left:50%;top:58%;transform:translate(-50%,-50%)";
     case "bottom-left": return "left:24px;bottom:10%";
+    case "bottom-right": return "right:24px;bottom:10%";
     case "bottom-center":
     default: return "left:50%;transform:translateX(-50%);bottom:12%";
   }
 }
 
-/** 纯函数：条目播放地址。本地走 asset 路由，网络走缓存路由。 */
-export function itemUrl(item: PlaylistItem): string {
+/** 纯函数：填充方式 → object-fit（blur=完整显示+模糊垫底，垫底层单独渲染）。 */
+export function mediaObjectFit(fit: string): "cover" | "contain" {
+  return fit === "contain" || fit === "blur" ? "contain" : "cover";
+}
+
+/** 纯函数：条目/元素播放地址。本地走 asset 路由，网络走缓存路由。 */
+export function itemUrl(item: Pick<PlaylistItem, "source" | "ref">): string {
   return item.source === "network"
     ? `/bootscreen/cache?url=${encodeURIComponent(item.ref)}`
     : `/bootscreen/asset?id=${encodeURIComponent(item.ref)}`;
 }
+export function elementUrl(el: BootElement): string {
+  return itemUrl({ source: el.source ?? "local", ref: el.ref ?? "" });
+}
 
-/** 纯函数：背景音乐与门。任一关 / 音量 0 / 安全模式 → 静音。 */
+/** 纯函数：背景音乐与门（兼容旧调用）。任一关 / 音量 0 / 安全模式 → 静音。 */
 export function bgmAudible(cfg: BootConfig, safeMode: boolean): boolean {
   if (safeMode || cfg.safeMode) return false;
   const bgm = cfg.audio.bgm;
   return !!bgm.enabled && !!bgm.ref && bgm.volume > 0;
+}
+
+/** 纯函数：裁剪窗口时长（终点 null 时用媒体时长/兜底时长推导），恒 >0。 */
+export function trimWindowMs(el: Pick<BootElement, "trimStartMs" | "trimEndMs">, mediaDurationMs?: number): number {
+  const start = Math.max(0, el.trimStartMs || 0);
+  if (el.trimEndMs !== null && el.trimEndMs !== undefined) return Math.max(1, el.trimEndMs - start);
+  if (mediaDurationMs && Number.isFinite(mediaDurationMs) && mediaDurationMs > start)
+    return mediaDurationMs - start;
+  return 4000;
+}
+/** 纯函数：当前播放位置是否到达裁剪终点（终点 null 永不到达，靠 ended）。 */
+export function reachedTrimEnd(el: Pick<BootElement, "trimEndMs">, currentMs: number): boolean {
+  return el.trimEndMs !== null && el.trimEndMs !== undefined && currentMs >= el.trimEndMs;
+}
+
+/** 安全模式下可播元素：network 整表忽略（本地优先、安全参数最高优先级）。 */
+export function playableElements(cfg: BootConfig, safeMode: boolean): BootElement[] {
+  return (cfg.elements ?? []).filter((e) => e.visible && (!safeMode || e.source !== "network"));
+}
+
+export interface ElementsHandle {
+  update(cfg: BootConfig): void;
+  setSelected(id: string | null): void;
+  destroy(): void;
+}
+export interface RenderElementsOpts {
+  safeMode?: boolean;
+  /** 编辑模式（设置页预览画布）：可拖动/缩放/旋转、选中框、声音元素显示占位签、不出声。 */
+  editable?: boolean;
+  selectedId?: string | null;
+  onSelect?: (id: string) => void;
+  onChange?: (el: BootElement) => void;
+  onChangeEnd?: (el: BootElement) => void;
+  onEditText?: (el: BootElement) => void;
+  onAssetFailed?: () => void;
+  /** 编辑预览固定展示的 sequence 元素（选中时）；缺省展示第一条。 */
+  pinnedSequenceId?: string | null;
+}
+
+interface ElNode {
+  wrap: HTMLElement;
+  inner: HTMLElement | null;
+  sig: string;
+  el: BootElement;
+  restartTimer: ReturnType<typeof setTimeout> | null;
+}
+
+export function renderElements(
+  container: HTMLElement, cfgIn: BootConfig, opts: RenderElementsOpts = {},
+): ElementsHandle {
+  let cfg = cfgIn;
+  const safeMode = !!opts.safeMode;
+  const editable = !!opts.editable;
+  let selectedId = opts.selectedId ?? null;
+  let destroyed = false;
+  const reducedMotion = (() => {
+    try { return window.matchMedia("(prefers-reduced-motion: reduce)").matches; } catch { return false; }
+  })();
+  const mediaFade = reducedMotion || editable ? 0 : 400;
+  const lang = () => normalizeLang(cfg.language);
+  const scale = () => clamp((container.clientWidth || 1280) / 1280, 0.22, 1.4);
+
+  container.classList.add("bs-stage");
+  const style = document.createElement("style");
+  style.textContent = `
+    .bs-stage{position:absolute;inset:0;overflow:hidden}
+    .bs-el{position:absolute;box-sizing:border-box}
+    .bs-el .bs-media{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+    .bs-el .bs-backdrop{position:absolute;inset:-40px;width:calc(100% + 80px);height:calc(100% + 80px);
+      object-fit:cover;filter:blur(48px) brightness(.55);pointer-events:none}
+    .bs-text{display:flex;align-items:center;justify-content:center}
+    .bs-glass{background:rgba(28,28,34,.55);backdrop-filter:blur(20px) saturate(1.4);
+      -webkit-backdrop-filter:blur(20px) saturate(1.4);border:1px solid rgba(255,255,255,.12);
+      border-radius:20px;letter-spacing:.02em;box-shadow:0 12px 40px rgba(0,0,0,.35);
+      max-width:100%;word-break:break-word;white-space:pre-wrap}
+    .bs-audio-chip{display:flex;align-items:center;justify-content:center;gap:6px;height:100%;
+      background:rgba(28,28,34,.65);border:1px dashed rgba(255,255,255,.35);border-radius:14px;
+      color:#f5f5f7;font-size:12px;padding:6px}
+    .bs-el.bs-editable{cursor:grab;touch-action:none}
+    .bs-el.bs-editable:active{cursor:grabbing}
+    .bs-el.bs-selected{outline:2px solid #0a84ff;outline-offset:2px;border-radius:6px}
+    .bs-handle{position:absolute;width:18px;height:18px;border-radius:50%;background:#0a84ff;
+      border:2px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.35);z-index:5;touch-action:none}
+    .bs-handle-resize{right:-9px;bottom:-9px;cursor:nwse-resize}
+    .bs-handle-rotate{left:50%;top:-30px;transform:translateX(-50%);cursor:grab}
+    .bs-handle-rotate::after{content:"";position:absolute;left:50%;top:16px;width:2px;height:14px;
+      background:#0a84ff;transform:translateX(-50%)}
+  `;
+  container.appendChild(style);
+
+  const nodes = new Map<string, ElNode>();
+  let sequenceTimer: ReturnType<typeof setTimeout> | null = null;
+  let sequenceIndex = -1;
+  let failures = 0;
+
+  const sequenceEls = () => playableElements(cfg, safeMode)
+    .filter((e) => e.playback === "sequence" && e.kind !== "text" && e.kind !== "audio");
+  const currentSequenceId = (): string | null => {
+    const seq = sequenceEls();
+    if (!seq.length) return null;
+    if (editable) {
+      const pinned = opts.pinnedSequenceId;
+      if (pinned && seq.some((e) => e.id === pinned)) return pinned;
+      if (selectedId && seq.some((e) => e.id === selectedId)) return selectedId;
+      return seq[0].id;
+    }
+    return seq[clamp(sequenceIndex, 0, seq.length - 1)]?.id ?? seq[0].id;
+  };
+
+  const applyWrapStyle = (node: ElNode, index: number) => {
+    const el = node.el;
+    const s = scale();
+    const isSeq = el.playback === "sequence" && el.kind !== "text" && el.kind !== "audio";
+    const showSeq = !isSeq || el.id === currentSequenceId();
+    node.wrap.style.cssText =
+      `left:${el.x}%;top:${el.y}%;width:${el.w}%;height:${el.h}%;z-index:${index + 1};` +
+      `transform:translate(-50%,-50%) rotate(${el.rotation}deg);opacity:${showSeq ? el.opacity : 0};` +
+      `display:${showSeq ? "" : "none"};transition:opacity ${mediaFade}ms ease-out;` +
+      (el.kind === "audio" && !editable ? "visibility:hidden;" : "");
+    node.wrap.classList.toggle("bs-selected", editable && el.id === selectedId);
+    node.wrap.classList.toggle("bs-editable", editable);
+    const glass = node.wrap.querySelector(".bs-glass") as HTMLElement | null;
+    if (glass && el.kind === "text") {
+      glass.textContent = renderTextTemplate(el.content ?? "", new Date(), lang());
+      glass.style.cssText =
+        `color:${el.color ?? "#f5f5f7"};text-align:${el.align ?? "center"};` +
+        `font-size:${clamp(el.fontSize ?? 15, 10, 48) * s}px;` +
+        `padding:${14 * s}px ${22 * s}px;border-radius:${20 * s}px`;
+    }
+    const media = node.inner as (HTMLVideoElement | HTMLImageElement | null);
+    if (media && (el.kind === "image" || el.kind === "animated" || el.kind === "video")) {
+      (media as HTMLElement).style.objectFit = mediaObjectFit(el.fit ?? "cover");
+    }
+    // 选中手柄（缩放/旋转）仅编辑模式
+    node.wrap.querySelectorAll(".bs-handle").forEach((h) => h.remove());
+    if (editable && el.id === selectedId) {
+      for (const kind of ["resize", "rotate"] as const) {
+        const h = document.createElement("div");
+        h.className = `bs-handle bs-handle-${kind}`;
+        h.dataset.handle = kind;
+        h.title = kind === "resize" ? "resize" : "rotate";
+        node.wrap.appendChild(h);
+      }
+    }
+  };
+
+  const releaseNode = (node: ElNode) => {
+    if (node.restartTimer) { clearTimeout(node.restartTimer); node.restartTimer = null; }
+    const m = node.inner as (HTMLVideoElement | HTMLAudioElement | null);
+    try { m?.pause?.(); } catch { /* ignore */ }
+    try { m?.removeAttribute?.("src"); m?.load?.(); } catch { /* ignore */ }
+    node.wrap.remove();
+  };
+
+  const failElement = (el: BootElement) => {
+    if (destroyed) return;
+    const node = nodes.get(el.id);
+    if (node) node.wrap.style.display = "none";
+    try { opts.onAssetFailed?.(); } catch { /* ignore */ }
+    if (!editable && el.playback === "sequence" && el.id === currentSequenceId()) {
+      failures += 1;
+      if (failures < Math.max(1, sequenceEls().length)) advanceSequence();
+    }
+  };
+
+  const seekTrimStart = (m: HTMLVideoElement | HTMLAudioElement, el: BootElement) => {
+    try {
+      const target = (el.trimStartMs || 0) / 1000;
+      if (target > 0 && Math.abs(m.currentTime - target) > 0.05) m.currentTime = target;
+    } catch { /* seek 失败不阻塞，继续播放 */ }
+  };
+  const playMedia = (m: HTMLVideoElement | HTMLAudioElement, el: BootElement) => {
+    seekTrimStart(m, el);
+    try {
+      const p = m.play();
+      if (p && typeof p.catch === "function") p.catch(() => {
+        // 自动播放被拒：强制静音重试一次，仍失败降级隐藏该元素，绝不弹窗
+        try {
+          m.muted = true;
+          if ("volume" in m) m.volume = 0;
+          const p2 = m.play();
+          p2?.catch?.(() => { if (el.kind !== "audio") failElement(el); });
+        } catch { if (el.kind !== "audio") failElement(el); }
+      });
+    } catch { if (el.kind !== "audio") failElement(el); }
+  };
+
+  const buildInner = (node: ElNode) => {
+    const el = node.el;
+    node.wrap.innerHTML = "";
+    node.inner = null;
+    if (el.kind === "text") {
+      node.wrap.classList.add("bs-text");
+      const glass = document.createElement("div");
+      glass.className = "bs-glass";
+      node.wrap.appendChild(glass);
+      node.inner = glass;
+      return;
+    }
+    node.wrap.classList.remove("bs-text");
+    const url = elementUrl(el);
+    if ((el.kind === "image" || el.kind === "animated") && el.fit === "blur") {
+      const bd = document.createElement("img");
+      bd.className = "bs-backdrop"; bd.alt = ""; bd.src = url;
+      node.wrap.appendChild(bd);
+    }
+    if (el.kind === "audio") {
+      if (editable) {
+        const chip = document.createElement("div");
+        chip.className = "bs-audio-chip";
+        chip.textContent = `♪ ${el.soundEnabled ? Math.round(el.volume * 100) + "%" : "off"}`;
+        node.wrap.appendChild(chip);
+      }
+      const a = document.createElement("audio");
+      a.src = url; a.preload = "auto";
+      const audible = !editable && isElementAudible(cfg, el, safeMode);
+      a.muted = !audible;
+      a.volume = audible ? clamp(el.volume, 0, 1) : 0;
+      a.loop = el.trimEndMs === null; // 有裁剪终点时靠 timeupdate 回起点循环
+      a.addEventListener("loadedmetadata", () => seekTrimStart(a, el), { once: true });
+      a.addEventListener("timeupdate", () => {
+        if (reachedTrimEnd(el, a.currentTime * 1000)) seekTrimStart(a, el);
+      });
+      a.addEventListener("ended", () => { if (!destroyed && audible) playMedia(a, el); });
+      node.wrap.appendChild(a);
+      node.inner = a;
+      if (audible) playMedia(a, el); // 编辑预览不出声；启动层过与门才播
+      return;
+    }
+    if (el.kind === "video") {
+      const v = document.createElement("video");
+      v.className = "bs-media"; v.src = url; v.playsInline = true; v.preload = "auto";
+      const audible = !editable && isElementAudible(cfg, el, safeMode);
+      v.muted = !audible;
+      v.volume = audible ? clamp(Math.min(cfg.audio.volume, el.volume || cfg.audio.volume), 0, 1) : 0;
+      const isSeq = el.playback === "sequence";
+      v.loop = !isSeq && el.trimEndMs === null;
+      v.addEventListener("loadedmetadata", () => seekTrimStart(v, el), { once: true });
+      v.addEventListener("timeupdate", () => {
+        if (!reachedTrimEnd(el, v.currentTime * 1000)) return;
+        if (isSeq && !editable) { if (el.id === currentSequenceId()) advanceSequence(); }
+        else seekTrimStart(v, el); // 常驻视频裁剪循环回起点
+      });
+      v.addEventListener("ended", () => {
+        if (destroyed) return;
+        if (isSeq && !editable) { if (el.id === currentSequenceId()) advanceSequence(); }
+        else if (!v.loop) playMedia(v, el);
+      });
+      v.addEventListener("error", () => failElement(el), { once: true });
+      node.wrap.appendChild(v);
+      node.inner = v;
+      // 首帧即挂 src 并尝试播放（sequence 非当前条不播，推进时再播）
+      if (!isSeq || el.id === currentSequenceId() || editable) playMedia(v, el);
+      return;
+    }
+    // image / animated
+    const img = document.createElement("img");
+    img.className = "bs-media"; img.alt = ""; img.src = url;
+    if (el.kind === "animated") img.dataset.animated = "1";
+    img.addEventListener("error", () => failElement(el), { once: true });
+    node.wrap.appendChild(img);
+    node.inner = img;
+    if (el.kind === "animated" && el.playback === "always" && !editable) {
+      const stay = Math.max(el.durationMs || 4000, 500);
+      const restart = () => {
+        if (destroyed || !nodes.has(el.id)) return;
+        img.src = url + (url.includes("?") ? "&" : "?") + "_r=" + Date.now();
+        node.restartTimer = setTimeout(restart, stay);
+      };
+      node.restartTimer = setTimeout(restart, stay);
+    }
+  };
+
+  const scheduleSequence = () => {
+    if (sequenceTimer) { clearTimeout(sequenceTimer); sequenceTimer = null; }
+    if (destroyed || editable) return;
+    const seq = sequenceEls();
+    if (seq.length <= 1 && cfg.loop !== "single") {
+      // 单条 sequence：视频靠 ended/裁剪循环，动图到时重播，静态图停留
+      const only = seq[0];
+      if (only?.kind === "animated") {
+        sequenceTimer = setTimeout(() => {
+          const node = nodes.get(only.id);
+          const img = node?.inner as HTMLImageElement | null;
+          if (img) img.src = elementUrl(only) + (elementUrl(only).includes("?") ? "&" : "?") + "_r=" + Date.now();
+          scheduleSequence();
+        }, Math.max(only.durationMs || 4000, 500));
+      }
+      return;
+    }
+    const cur = seq[clamp(sequenceIndex, 0, seq.length - 1)];
+    if (!cur) return;
+    if (cur.kind === "video" && cur.trimEndMs === null && !(cur.durationMs && cfg.loop !== "single")) return;
+    const stay = cur.kind === "video"
+      ? Math.min(trimWindowMs(cur), Math.max(cur.durationMs || trimWindowMs(cur), 500))
+      : Math.max(cur.durationMs || 4000, 500);
+    sequenceTimer = setTimeout(() => advanceSequence(), stay);
+  };
+
+  function advanceSequence() {
+    if (destroyed || editable) return;
+    const seq = sequenceEls();
+    if (!seq.length) return;
+    const next = nextIndex(sequenceIndex, seq.length, cfg.loop);
+    if (next < 0) return; // once 播完停在最后一帧
+    const prevId = seq[clamp(sequenceIndex, 0, seq.length - 1)]?.id;
+    sequenceIndex = next;
+    failures = 0;
+    sync();
+    // 交叉淡化：旧条淡出后隐藏（sync 已隐藏时用 opacity 过渡兜底，reduced-motion 直接切换）
+    if (prevId && prevId !== seq[next].id && mediaFade > 0) {
+      const prev = nodes.get(prevId);
+      if (prev) {
+        prev.wrap.style.display = "";
+        prev.wrap.style.opacity = "0";
+        setTimeout(() => { if (!destroyed && prev.el.id !== currentSequenceId()) prev.wrap.style.display = "none"; }, mediaFade);
+      }
+    }
+    const node = nodes.get(seq[next].id);
+    const media = node?.inner as HTMLVideoElement | null;
+    if (media && seq[next].kind === "video") playMedia(media, seq[next]);
+    scheduleSequence();
+  }
+
+  const attachEditable = (node: ElNode) => {
+    if (!editable) return;
+    node.wrap.addEventListener("pointerdown", (e) => {
+      const el = node.el;
+      opts.onSelect?.(el.id);
+      selectedId = el.id;
+      sync();
+      const handle = (e.target as HTMLElement).dataset?.handle;
+      const rect = container.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const startX = e.clientX, startY = e.clientY;
+      const orig = { x: el.x, y: el.y, w: el.w, h: el.h, rotation: el.rotation };
+      const cx = rect.left + (el.x / 100) * rect.width;
+      const cy = rect.top + (el.y / 100) * rect.height;
+      const startAngle = Math.atan2(startY - cy, startX - cx) * 180 / Math.PI;
+      try { node.wrap.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      e.preventDefault(); e.stopPropagation();
+      const move = (ev: PointerEvent) => {
+        const dxPct = ((ev.clientX - startX) / rect.width) * 100;
+        const dyPct = ((ev.clientY - startY) / rect.height) * 100;
+        if (handle === "resize") {
+          el.w = clamp(orig.w + dxPct * 2, 2, 100);
+          el.h = clamp(orig.h + dyPct * 2, 2, 100);
+        } else if (handle === "rotate") {
+          const ang = Math.atan2(ev.clientY - cy, ev.clientX - cx) * 180 / Math.PI;
+          let r = orig.rotation + (ang - startAngle);
+          while (r > 180) r -= 360;
+          while (r < -180) r += 360;
+          el.rotation = Math.round(r);
+        } else {
+          el.x = clamp(orig.x + dxPct, 0, 100);
+          el.y = clamp(orig.y + dyPct, 0, 100);
+        }
+        const idx = playableElements(cfg, safeMode).findIndex((x) => x.id === el.id);
+        applyWrapStyle(node, Math.max(0, idx));
+        opts.onChange?.(el);
+      };
+      const up = () => {
+        node.wrap.removeEventListener("pointermove", move);
+        node.wrap.removeEventListener("pointerup", up);
+        opts.onChangeEnd?.(el);
+      };
+      node.wrap.addEventListener("pointermove", move);
+      node.wrap.addEventListener("pointerup", up);
+    });
+    node.wrap.addEventListener("dblclick", (e) => {
+      if (node.el.kind === "text") { e.preventDefault(); e.stopPropagation(); opts.onEditText?.(node.el); }
+    });
+  };
+
+  function sync() {
+    if (destroyed) return;
+    const els = playableElements(cfg, safeMode);
+    const seq = sequenceEls();
+    if (sequenceIndex < 0 && seq.length) sequenceIndex = 0;
+    if (sequenceIndex >= seq.length) sequenceIndex = Math.max(0, seq.length - 1);
+    const seen = new Set<string>();
+    els.forEach((el, index) => {
+      seen.add(el.id);
+      let node = nodes.get(el.id);
+      const sig = `${el.kind}|${el.source ?? ""}|${el.ref ?? ""}|${el.fit ?? ""}`;
+      if (!node) {
+        const wrap = document.createElement("div");
+        wrap.className = "bs-el";
+        wrap.dataset.elementId = el.id;
+        wrap.dataset.elementKind = el.kind;
+        container.appendChild(wrap);
+        node = { wrap, inner: null, sig: "", el, restartTimer: null };
+        nodes.set(el.id, node);
+        attachEditable(node);
+      }
+      node.el = el;
+      if (node.sig !== sig) {
+        if (node.restartTimer) { clearTimeout(node.restartTimer); node.restartTimer = null; }
+        node.sig = sig;
+        buildInner(node);
+      } else if (el.kind === "audio" && editable) {
+        const chip = node.wrap.querySelector(".bs-audio-chip");
+        if (chip) chip.textContent = `♪ ${el.soundEnabled ? Math.round(el.volume * 100) + "%" : "off"}`;
+      }
+      applyWrapStyle(node, index);
+    });
+    for (const [id, node] of [...nodes]) {
+      if (!seen.has(id)) { releaseNode(node); nodes.delete(id); }
+    }
+  }
+
+  sync(); // 首帧同步构建：元素布局/文字/媒体 src 立即就位
+  scheduleSequence();
+
+  return {
+    update(next: BootConfig) { cfg = next; sync(); },
+    setSelected(id: string | null) { selectedId = id; sync(); },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      if (sequenceTimer) clearTimeout(sequenceTimer);
+      for (const node of nodes.values()) releaseNode(node);
+      nodes.clear();
+      style.remove();
+    },
+  };
 }
 
 export function createOverlay(cfg: BootConfig, safeMode: boolean, opts: { preview?: boolean } = {}): OverlayHandle {
@@ -50,10 +493,6 @@ export function createOverlay(cfg: BootConfig, safeMode: boolean, opts: { previe
     try { return window.matchMedia("(prefers-reduced-motion: reduce)").matches; } catch { return false; }
   })();
   const fade = reducedMotion ? Math.min(cfg.timing.fadeOutMs, 80) : cfg.timing.fadeOutMs;
-  const mediaFade = reducedMotion ? 0 : 400;
-  const align = cfg.text.align === "left" ? "left" : cfg.text.align === "right" ? "right" : "center";
-  const fontSize = clamp(Number(cfg.text.fontSize) || 15, 10, 48);
-  const opacity = clamp(Number(cfg.text.opacity ?? 0.85), 0, 1);
   const lang = normalizeLang(cfg.language);
   root.innerHTML = `
   <style>
@@ -62,113 +501,32 @@ export function createOverlay(cfg: BootConfig, safeMode: boolean, opts: { previe
       font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;
       opacity:1;transition:opacity ${fade}ms ease-out;overflow:hidden;cursor:pointer}
     .layer.fading{opacity:0;pointer-events:none}
-    .media{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity ${mediaFade}ms ease-out}
-    .media.on{opacity:1}
-    .glass{position:absolute;${textPositionCss(cfg.text.position)};
-      background:rgba(28,28,34,.55);backdrop-filter:blur(20px) saturate(1.4);-webkit-backdrop-filter:blur(20px) saturate(1.4);
-      border:1px solid rgba(255,255,255,.12);border-radius:20px;padding:14px 22px;max-width:80vw;
-      color:#f5f5f7;text-align:${align};
-      font-size:${fontSize}px;opacity:${opacity};letter-spacing:.02em;box-shadow:0 12px 40px rgba(0,0,0,.35)}
-    .mark{position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);width:76px;height:76px;
-      display:flex;align-items:center;justify-content:center;filter:drop-shadow(0 12px 32px rgba(0,0,0,.4))}
-    .hint{position:absolute;right:18px;bottom:16px;color:rgba(245,245,247,.45);font-size:12px}
+    .progress{position:absolute;left:0;bottom:0;height:2px;width:0;background:rgba(245,245,247,.55);z-index:60}
+    .progress.done{transition:width 160ms ease-out !important;width:100% !important}
+    .hint{position:absolute;right:18px;bottom:16px;color:rgba(245,245,247,.45);font-size:12px;z-index:60}
   </style>
   <div class="layer" part="layer">
-    <div class="mark" aria-hidden="true">${canopyIconSvg(76, "color")}</div>
-    ${cfg.text.content ? `<div class="glass"></div>` : ""}
+    <div class="stage-host" style="position:absolute;inset:0"></div>
     <div class="hint"></div>
+    ${cfg.display?.progressLine !== false ? `<div class="progress"></div>` : ""}
   </div>`;
   const layer = root.querySelector(".layer") as HTMLElement;
-  const glass = root.querySelector(".glass") as HTMLElement | null;
-  if (glass) glass.textContent = cfg.text.content; // textContent 防注入
+  const stageHost = root.querySelector(".stage-host") as HTMLElement;
   const hint = root.querySelector(".hint") as HTMLElement | null;
   if (hint) hint.textContent = t(lang, "skipHint");
+  const progressEl = root.querySelector(".progress") as HTMLElement | null;
+  if (progressEl) {
+    progressEl.style.transition = `width ${Math.max(1, cfg.timing.fallbackMs)}ms linear`;
+    requestAnimationFrame(() => { progressEl.style.width = "100%"; });
+  }
 
   let destroyed = false;
-  let mediaEl: HTMLVideoElement | HTMLImageElement | null = null;
-  let bgmEl: HTMLAudioElement | null = null;
-  let advanceTimer: ReturnType<typeof setTimeout> | null = null;
   let onAssetFailed: (() => void) | null = null;
-  const items = playableItems(cfg.playlist, safeMode);
-  let index = -1;
-  let failures = 0;
-
-  const clearMedia = () => {
-    if (advanceTimer) { clearTimeout(advanceTimer); advanceTimer = null; }
-    if (mediaEl) {
-      try { (mediaEl as HTMLVideoElement).pause?.(); } catch { /* ignore */ }
-      try { mediaEl.removeAttribute("src"); (mediaEl as HTMLVideoElement).load?.(); } catch { /* ignore */ }
-      mediaEl.remove(); mediaEl = null;
-    }
-  };
-  const clearBgm = () => {
-    if (!bgmEl) return;
-    try { bgmEl.pause(); } catch { /* ignore */ }
-    try { bgmEl.removeAttribute("src"); bgmEl.load(); } catch { /* ignore */ }
-    bgmEl.remove(); bgmEl = null;
-  };
-  const startBgm = () => {
-    if (destroyed || !bgmAudible(cfg, safeMode)) return;
-    try {
-      const ref = String(cfg.audio.bgm.ref);
-      const a = document.createElement("audio");
-      a.src = /^https:\/\//i.test(ref)
-        ? `/bootscreen/cache?url=${encodeURIComponent(ref)}`
-        : `/bootscreen/asset?id=${encodeURIComponent(ref)}`;
-      a.loop = true;
-      a.volume = clamp(cfg.audio.bgm.volume, 0, 1);
-      a.preload = "auto";
-      bgmEl = a;
-      layer.appendChild(a);
-      const p = a.play();
-      if (p && typeof p.catch === "function") p.catch(() => clearBgm()); // 自动播放被拒：静默放弃，绝不弹窗
-    } catch { clearBgm(); }
-  };
-  const playNext = () => {
-    if (destroyed || items.length === 0) return;
-    index = nextIndex(index, items.length, cfg.loop);
-    if (index < 0) return; // once 播完停在最后一帧/文字层
-    const item: PlaylistItem = items[index];
-    clearMedia();
-    const url = itemUrl(item);
-    try {
-      if (item.kind === "video") {
-        const v = document.createElement("video");
-        v.className = "media"; v.src = url; v.playsInline = true; v.preload = "auto";
-        const audible = isAudible(cfg, item, safeMode);
-        v.muted = !audible; v.volume = audible ? cfg.audio.volume : 0;
-        v.loop = cfg.loop === "single";
-        v.addEventListener("canplay", () => { v.classList.add("on"); failures = 0; }, { once: true });
-        v.addEventListener("error", () => fail(), { once: true });
-        v.addEventListener("ended", () => { if (cfg.loop !== "single") playNext(); });
-        mediaEl = v; layer.prepend(v);
-        const p = v.play();
-        if (p && typeof p.catch === "function") p.catch(() => {
-          // 自动播放被拒：强制静音重试一次，仍失败降级文字层，绝不弹窗
-          try { v.muted = true; v.volume = 0; const p2 = v.play(); p2?.catch?.(() => fail()); }
-          catch { fail(); }
-        });
-        if (item.durationMs > 0 && cfg.loop !== "single")
-          advanceTimer = setTimeout(() => playNext(), Math.max(item.durationMs, 500));
-      } else {
-        const img = document.createElement("img");
-        img.className = "media"; img.alt = ""; img.src = url;
-        img.addEventListener("load", () => { img.classList.add("on"); failures = 0; }, { once: true });
-        img.addEventListener("error", () => fail(), { once: true });
-        mediaEl = img; layer.prepend(img);
-        advanceTimer = setTimeout(() => playNext(), Math.max(item.durationMs || 4000, 500));
-      }
-    } catch { fail(); }
-  };
-  const fail = () => {
-    if (destroyed) return;
-    failures += 1;
-    clearMedia();
-    try { onAssetFailed?.(); } catch { /* ignore */ }
-    if (failures < items.length) playNext(); // 跳过坏条；全表失败只剩文字层
-  };
-  // 素材/BGM 异步填充，不阻塞占位展示
-  setTimeout(() => { try { playNext(); startBgm(); } catch { /* ignore */ } }, 0);
+  // 快照元素首帧：同步渲染全部元素（文字/图像/影音/动图/视频布局），不等 host、不等定时器
+  const elements = renderElements(stageHost, cfg, {
+    safeMode,
+    onAssetFailed: () => { try { onAssetFailed?.(); } catch { /* ignore */ } },
+  });
 
   return {
     host,
@@ -176,13 +534,13 @@ export function createOverlay(cfg: BootConfig, safeMode: boolean, opts: { previe
       try {
         const d = reducedMotion ? Math.min(ms, 80) : ms;
         layer.style.transitionDuration = `${Math.max(0, d)}ms`;
+        progressEl?.classList.add("done");
         layer.classList.add("fading");
       } catch { /* ignore */ }
     },
     destroy() {
       if (destroyed) return; destroyed = true;
-      clearMedia();
-      clearBgm();
+      elements.destroy();
       try { host.remove(); } catch { /* ignore */ }
     },
     setOnAssetFailed(cb) { onAssetFailed = cb; },

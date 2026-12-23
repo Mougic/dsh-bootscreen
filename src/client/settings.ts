@@ -2,10 +2,14 @@
 // 自定义 Toggle / 自定义下拉（禁原生 select/checkbox）、设置搜索过滤行、Esc/点遮罩关闭、
 // 深色跟随 prefers-color-scheme、中英双语按 cfg.language。预览时收起 sheet、结束恢复。
 import {
-  defaultConfig, exportConfig, isAllowedNetworkRef,
-  type BootConfig, type PlaylistItem,
+  defaultConfig, deriveLegacyFromElements, exportConfig, isAllowedNetworkRef,
+  makeMediaElement, makeTextElement, textPositionToXY, validateConfig,
+  type BootConfig, type BootElement, type PlaylistItem,
 } from "../core/config.ts";
+import { renderElements, type ElementsHandle } from "./overlay.ts";
 import { buildIco, buildIcns, buildWindowsIconScript, buildWindowsIconRestoreScript } from "../core/icon-pack.ts";
+import { precheckUpload } from "../core/assets.ts";
+import { VERSION } from "../core/version.ts";
 import { canopyIconSvg, canopySvgSource } from "./icon.ts";
 import { normalizeLang, searchText, t, type I18nKey, type Lang } from "./i18n.ts";
 
@@ -14,7 +18,7 @@ export interface SettingsApi {
   reset(): Promise<BootConfig | null>;
   importJson(json: string): Promise<BootConfig | null>;
   /** 上传素材；audio 返回 kind:"audio"（设为背景音乐，不进播放列表）。 */
-  upload(file: File): Promise<{ id: string; kind: "video" | "image" | "audio" } | null>;
+  upload(file: File): Promise<{ id: string; kind: "video" | "image" | "audio"; animated?: boolean } | null>;
   /** 预览播放层；Promise 在预览结束（点击/Esc/超时）后 resolve，设置页据此恢复 sheet。 */
   preview(cfg: BootConfig): Promise<void>;
   /** 删除 host 上的本地素材文件（DELETE /bootscreen/asset?id=）。 */
@@ -206,6 +210,21 @@ button.btn.primary{background:var(--blue);color:#fff}
 button.btn.danger{color:var(--red)}
 button.btn.small{padding:5px 9px;font-size:13px;min-height:30px}
 button.btn:disabled{opacity:.4;cursor:default}
+button.btn:active:not(:disabled),.toggle:active,.dd-btn:active,.dd-opt:active{transform:scale(.96);filter:brightness(.94)}
+button.btn{transition:transform .08s ease-out,filter .08s ease-out,opacity .15s}
+button.btn.busy{opacity:.65;pointer-events:none}
+button.btn.busy::before{content:"";display:inline-block;width:12px;height:12px;margin-right:7px;vertical-align:-2px;
+  border:2px solid currentColor;border-top-color:transparent;border-radius:50%;animation:bs-spin .7s linear infinite}
+@keyframes bs-spin{to{transform:rotate(360deg)}}
+.toast{position:absolute;left:50%;bottom:86px;transform:translate(-50%,12px);z-index:60;max-width:88vw;
+  background:rgba(28,28,30,.92);color:#f5f5f7;border-radius:999px;padding:10px 18px;font-size:14px;
+  box-shadow:0 12px 36px rgba(0,0,0,.35);opacity:0;pointer-events:none;transition:opacity .18s ease-out,transform .18s ease-out;
+  text-align:center;backdrop-filter:blur(16px)}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.ok{background:rgba(28,120,60,.94)}
+.toast.err{background:rgba(180,20,35,.94)}
+.steps{font-size:13px;line-height:1.65;color:var(--text);padding:10px 2px}
+.customprev{width:64px;height:64px;border-radius:14px;object-fit:cover;background:var(--fill)}
 .bar{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;position:sticky;bottom:0;background:var(--bg);padding:10px 0 4px}
 .msg{font-size:12px;color:var(--muted);min-height:16px;margin-top:6px}
 .item{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--line);font-size:13px}
@@ -224,7 +243,34 @@ button.btn:disabled{opacity:.4;cursor:default}
 pre.log{background:var(--input);border:1px solid var(--line);border-radius:10px;padding:10px;font-size:11px;
   max-height:150px;overflow:auto;white-space:pre-wrap;word-break:break-all;margin:6px 0}
 .empty{color:var(--muted);font-size:13px;padding:10px 0}
+.sheet.dropping{outline:3px dashed var(--blue);outline-offset:-10px}
 .noresult{display:none;color:var(--muted);font-size:13px;text-align:center;padding:18px 0}
+.previewwrap{position:sticky;top:-20px;z-index:20;background:var(--bg);padding:6px 0 10px;margin-bottom:4px}
+.previewlabel{font-size:12px;color:var(--muted);font-weight:600;margin:0 4px 6px}
+.previewcanvas{position:relative;width:100%;aspect-ratio:16/9;border-radius:16px;overflow:hidden;
+  background:radial-gradient(120% 120% at 50% 20%,#2c2c34 0%,#141419 55%,#0b0b0f 100%);
+  box-shadow:0 10px 32px rgba(0,0,0,.28);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif}
+.previewhint{font-size:12px;color:var(--muted);margin:6px 4px 0;line-height:1.5}
+.previewedit{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);z-index:70;width:min(420px,90%);
+  border:0;border-radius:12px;padding:11px 14px;font-size:15px;background:rgba(255,255,255,.96);color:#1d1d1f;
+  box-shadow:0 12px 36px rgba(0,0,0,.4)}
+.catlist{background:var(--card);border-radius:16px;padding:2px 14px}
+.catrow{display:flex;align-items:center;gap:12px;width:100%;text-align:left;border:0;background:none;color:var(--text);
+  padding:13px 0;border-bottom:1px solid var(--line);cursor:pointer;font-size:15px;min-height:56px}
+.catrow:last-child{border-bottom:0}
+.catrow:active{opacity:.55}
+.catrow .catmain{flex:1;min-width:0}
+.catrow .cathint{display:block;color:var(--muted);font-size:12px;margin-top:2px;font-weight:400}
+.catrow .catval{color:var(--muted);font-size:13px;flex:none}
+.catrow .chev{color:var(--muted);font-size:18px;flex:none}
+.backbar{display:flex;align-items:center;gap:8px;margin:2px 0 4px}
+.backbtn{border:0;background:none;color:var(--blue);font-size:15px;cursor:pointer;padding:8px 4px;min-height:44px}
+.backtitle{font-size:17px;font-weight:600}
+.elrow{display:flex;align-items:center;gap:8px;padding:9px 0;border-bottom:1px solid var(--line);font-size:13px}
+.elrow:last-child{border-bottom:0}
+.elrow.selected{background:var(--fill);border-radius:10px;padding-left:8px;padding-right:8px}
+.elrow .elmeta{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+input[type=color]{width:52px;height:34px;border:1px solid var(--border);border-radius:9px;background:var(--input);padding:2px;cursor:pointer}
 `;
 
 export function openSettings(
@@ -232,9 +278,14 @@ export function openSettings(
   api: SettingsApi,
   opts: { invalid?: boolean } = {},
 ): () => void {
-  let cfg: BootConfig = JSON.parse(JSON.stringify(cfgIn));
+  // 打开即归一化：旧配置（v1）自动迁移为元素模型，预览与编辑都以 elements 为准
+  let cfg: BootConfig = validateConfig(JSON.parse(JSON.stringify(cfgIn))).config;
+  let view = "home"; // 类目钻入导航：home=类目列表，其余为类目 id
+  let selectedElementId: string | null = cfg.elements[0]?.id ?? null;
+  let previewHandle: ElementsHandle | null = null;
   let invalid = !!opts.invalid;
   let diag: unknown = null;
+  let thumbObserver: IntersectionObserver | null = null;
   let closed = false;
   const lang = (): Lang => normalizeLang(cfg.language);
   const L = (k: I18nKey) => t(lang(), k);
@@ -289,7 +340,37 @@ export function openSettings(
       if (closeDropdown) { const c = closeDropdown; closeDropdown = null; c(); return; }
       const pop = el("div", "dd-pop");
       pop.setAttribute("role", "listbox");
-      const close = () => { pop.remove(); if (closeDropdown === close) closeDropdown = null; };
+      /* B3+A4：拖放/粘贴/文件选择共用上传：逐个预检大小（超限不发请求），音频设 BGM，其余进列表 */
+  const handleUploadFiles = async (files: File[]) => {
+    if (!files.length) return;
+    let okCount = 0;
+    let lastAnimated = false;
+    let lastAudio = false;
+    for (const f of files) {
+      const pre = precheckUpload(f.size, f.type || f.name);
+      if (!pre.ok) {
+        msg(`${L("uploadTooLarge")}（${formatBytes(f.size)} > ${formatBytes(pre.limit)}）`, "err");
+        continue;
+      }
+      msg(L("uploading"));
+      const saved = await api.upload(f);
+      if (!saved) { msg(L("uploadFailed"), "err"); continue; }
+      okCount += 1;
+      lastAnimated = !!saved.animated;
+      lastAudio = saved.kind === "audio";
+      if (saved.kind === "audio") { cfg.audio.bgm.ref = saved.id; syncBgmToElement(); }
+      else {
+        cfg.playlist.push({ id: saved.id, kind: saved.kind, source: "local", ref: saved.id, durationMs: 4000, muted: true, animated: !!saved.animated });
+        syncPlaylistToElements();
+      }
+    }
+    if (okCount > 0) {
+      render();
+      const base = lastAudio ? L("bgmUploaded") : lastAnimated ? L("animatedUploaded") : L("uploaded");
+      msg(okCount > 1 ? `${base} ×${okCount}` : base, "ok");
+    }
+  };
+  const close = () => { pop.remove(); if (closeDropdown === close) closeDropdown = null; };
       closeDropdown = close;
       options.forEach((o) => {
         const opt = el("button", "dd-opt" + (o.value === get() ? " active" : ""));
@@ -339,10 +420,28 @@ export function openSettings(
     return wrap;
   };
 
-  const makeButton = (text: string, cls: string, onClick: () => void) => {
+  const makeButton = (text: string, cls: string, onClick: () => void | Promise<void>) => {
     const b = el("button", `btn ${cls}`, text);
     b.type = "button";
-    b.addEventListener("click", onClick);
+    b.addEventListener("click", () => {
+      if (b.disabled || b.classList.contains("busy")) return;
+      let result: void | Promise<void>;
+      try { result = onClick(); } catch { msg(L("actionFailed"), "err"); return; }
+      if (result && typeof (result as Promise<void>).then === "function") {
+        // 异步按钮即时反馈：忙碌转圈 + 禁用防连点，完成恢复（成功/失败由各 handler toast）
+        const original = b.textContent;
+        b.classList.add("busy");
+        b.disabled = true;
+        b.setAttribute("aria-busy", "true");
+        b.textContent = text === L("save") ? L("saving") : L("working");
+        void (result as Promise<void>).catch(() => msg(L("actionFailed"), "err")).finally(() => {
+          b.classList.remove("busy");
+          b.disabled = false;
+          b.removeAttribute("aria-busy");
+          if (b.isConnected && b.textContent !== original) b.textContent = original;
+        });
+      }
+    });
     return b;
   };
 
@@ -355,9 +454,10 @@ export function openSettings(
     r.append(lab, control);
     return r;
   };
-  const group = (titleKey: I18nKey, rows: Node[]) => {
+  const group = (titleKey: I18nKey, rows: Node[], cat = "") => {
     const wrap = el("section");
     wrap.dataset.group = "1";
+    if (cat) wrap.dataset.cat = cat;
     wrap.appendChild(el("div", "gtitle", L(titleKey)));
     const card = el("div", "card");
     rows.forEach((r) => card.appendChild(r));
@@ -366,14 +466,126 @@ export function openSettings(
   };
 
   let msgEl: HTMLElement | null = null;
-  const msg = (text: string) => { if (msgEl) msgEl.textContent = text; };
-  const collect = (): BootConfig => {
-    cfg.showSettingsEntry = cfg.entryMode !== "never"; // 旧字段与 entryMode 同步
-    return JSON.parse(JSON.stringify(cfg));
+  let toastEl: HTMLElement | null = null;
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 即时反馈 toast：固定浮在底部按钮栏上方（旧版消息在页面最底部、滚动时看不见=「没反馈」）。 */
+  const msg = (text: string, kind: "ok" | "err" | "info" = "info") => {
+    if (msgEl) msgEl.textContent = text;
+    if (!toastEl || !toastEl.isConnected) {
+      toastEl = el("div", "toast");
+      toastEl.setAttribute("role", "status");
+      toastEl.setAttribute("aria-live", "polite");
+      root.appendChild(toastEl);
+    }
+    toastEl.textContent = (kind === "ok" ? "✓ " : kind === "err" ? "✕ " : "") + text;
+    toastEl.className = "toast show" + (kind === "info" ? "" : " " + kind);
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { if (toastEl) toastEl.className = "toast"; }, 2800);
   };
+  const collect = (): BootConfig => {
+    deriveLegacyFromElements(cfg); // elements 为权威，兼容字段派生回写
+    cfg.showSettingsEntry = cfg.entryMode !== "never";
+    const v = validateConfig(JSON.parse(JSON.stringify(cfg)));
+    return v.ok ? v.config : JSON.parse(JSON.stringify(cfg));
+  };
+  /* 实时预览：设置改动即反映到顶部预览画布（与启动层共用 renderElements） */
+  const refreshPreview = () => {
+    try { previewHandle?.update(cfg); } catch { /* 预览失败不影响设置 */ }
+  };
+  const textEl = (): BootElement => {
+    let el = cfg.elements.find((e) => e.kind === "text");
+    if (!el) { el = makeTextElement(); cfg.elements.push(el); }
+    return el;
+  };
+  const syncTextToElement = () => {
+    const el = textEl();
+    const xy = textPositionToXY(cfg.text.position);
+    el.content = cfg.text.content; el.x = xy.x; el.y = xy.y;
+    el.fontSize = cfg.text.fontSize; el.opacity = cfg.text.opacity; el.align = cfg.text.align;
+  };
+  const syncBgmToElement = () => {
+    const idx = cfg.elements.findIndex((e) => e.kind === "audio");
+    if (!cfg.audio.bgm.ref) { if (idx >= 0) cfg.elements.splice(idx, 1); return; }
+    const ref = cfg.audio.bgm.ref;
+    const source = /^https:\/\//i.test(ref) ? "network" as const : "local" as const;
+    if (idx >= 0) {
+      Object.assign(cfg.elements[idx], { source, ref, soundEnabled: cfg.audio.bgm.enabled, volume: cfg.audio.bgm.volume });
+    } else {
+      cfg.elements.push(makeMediaElement("audio", source, ref, {
+        id: "el-bgm", x: 92, y: 8, w: 12, h: 8,
+        soundEnabled: cfg.audio.bgm.enabled, volume: cfg.audio.bgm.volume,
+      }));
+    }
+  };
+  const syncPlaylistToElements = () => {
+    const seq: BootElement[] = cfg.playlist.map((item) => {
+      const kind = item.kind === "video" ? "video" as const : item.animated ? "animated" as const : "image" as const;
+      const found = cfg.elements.find((e) => e.id === `el-${item.id}`) ??
+        cfg.elements.find((e) => e.playback === "sequence" && e.ref === item.ref && e.kind === kind);
+      if (found) {
+        Object.assign(found, {
+          kind, source: item.source, ref: item.ref, durationMs: item.durationMs,
+          soundEnabled: item.kind === "video" ? !item.muted : false, playback: "sequence" as const,
+        });
+        return found;
+      }
+      return makeMediaElement(kind, item.source, item.ref, {
+        id: `el-${item.id}`.slice(0, 80), fit: cfg.display.fit, durationMs: item.durationMs,
+        soundEnabled: item.kind === "video" ? !item.muted : false,
+      });
+    });
+    const rest = cfg.elements.filter((e) => !seq.includes(e) &&
+      !(e.playback === "sequence" && e.kind !== "text" && e.kind !== "audio"));
+    cfg.elements = [...seq, ...rest];
+  };
+  const kindLabel = (kind: BootElement["kind"]) => L(
+    kind === "text" ? "elText" : kind === "image" ? "elImage" : kind === "animated" ? "elAnimated"
+      : kind === "video" ? "elVideo" : "elAudio");
+  /* B3+A4：拖放/粘贴/文件选择共用上传：逐个预检大小（超限不发请求），音频设 BGM，其余进列表 */
+  const handleUploadFiles = async (files: File[]) => {
+    if (!files.length) return;
+    let okCount = 0;
+    let lastAnimated = false;
+    let lastAudio = false;
+    for (const f of files) {
+      const pre = precheckUpload(f.size, f.type || f.name);
+      if (!pre.ok) {
+        msg(`${L("uploadTooLarge")}（${formatBytes(f.size)} > ${formatBytes(pre.limit)}）`, "err");
+        continue;
+      }
+      msg(L("uploading"));
+      const saved = await api.upload(f);
+      if (!saved) { msg(L("uploadFailed"), "err"); continue; }
+      okCount += 1;
+      lastAnimated = !!saved.animated;
+      lastAudio = saved.kind === "audio";
+      if (saved.kind === "audio") { cfg.audio.bgm.ref = saved.id; syncBgmToElement(); }
+      else {
+        cfg.playlist.push({ id: saved.id, kind: saved.kind, source: "local", ref: saved.id, durationMs: 4000, muted: true, animated: !!saved.animated });
+        syncPlaylistToElements();
+      }
+    }
+    if (okCount > 0) {
+      render();
+      const base = lastAudio ? L("bgmUploaded") : lastAnimated ? L("animatedUploaded") : L("uploaded");
+      msg(okCount > 1 ? `${base} ×${okCount}` : base, "ok");
+    }
+  };
+  const onPaste = (e: ClipboardEvent) => {
+    if (closed || host.style.display === "none") return;
+    const files = [...(e.clipboardData?.files ?? [])];
+    if (!files.length) return; // 纯文本粘贴不拦截
+    e.preventDefault();
+    void handleUploadFiles(files);
+  };
+  document.addEventListener("paste", onPaste);
   const close = () => {
     if (closed) return;
     closed = true;
+    previewHandle?.destroy(); previewHandle = null;
+    thumbObserver?.disconnect();
+    thumbObserver = null;
+    try { document.removeEventListener("paste", onPaste); } catch { /* ignore */ }
     try { document.removeEventListener("keydown", onKey, true); } catch { /* ignore */ }
     try { host.remove(); } catch { /* ignore */ }
   };
@@ -397,7 +609,7 @@ export function openSettings(
   const copyText = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      msg(L("copied"));
+      msg(L("copied"), "ok");
     } catch {
       try {
         const ta = document.createElement("textarea");
@@ -406,8 +618,8 @@ export function openSettings(
         ta.select();
         document.execCommand("copy");
         ta.remove();
-        msg(L("copied"));
-      } catch { msg(L("copyFailed")); }
+        msg(L("copied"), "ok");
+      } catch { msg(L("copyFailed"), "err"); }
     }
   };
 
@@ -421,18 +633,12 @@ export function openSettings(
       (v) => { cfg.language = v as Lang; render(); },
       L("language"),
     )),
-    row("entryMode", makeDropdown(
-      [
-        { value: "auto", label: L("entryAuto") },
-        { value: "always", label: L("entryAlways") },
-        { value: "never", label: L("entryNever") },
-      ],
-      () => cfg.entryMode,
-      (v) => (cfg.entryMode = v as BootConfig["entryMode"]),
-      L("entryMode"),
-    )),
+    row("entryMode", makeToggle("entryMode",
+      () => cfg.entryMode !== "never",
+      (v) => { cfg.entryMode = v ? "always" : "never"; cfg.showSettingsEntry = v; },
+      L("entryMode")), "entryHint"),
     row("faviconSync", makeToggle("faviconSync", () => cfg.faviconSync, (v) => (cfg.faviconSync = v), L("faviconSync")), "faviconSyncHint"),
-  ]);
+  ], "general");
 
   const playbackGroup = () => {
     const bgmFile = el("input");
@@ -442,11 +648,15 @@ export function openSettings(
     bgmFile.addEventListener("change", async () => {
       const f = bgmFile.files?.[0];
       if (!f) return;
+      const pre = precheckUpload(f.size, f.type || f.name);
+      if (!pre.ok) { msg(`${L("uploadTooLarge")}（${formatBytes(f.size)} > ${formatBytes(pre.limit)}）`, "err"); return; }
+      msg(L("uploading"));
       const saved = await api.upload(f);
-      if (!saved || saved.kind !== "audio") { msg(L("uploadFailed")); return; }
+      if (!saved || saved.kind !== "audio") { msg(L("uploadFailed"), "err"); return; }
       cfg.audio.bgm.ref = saved.id;
+      syncBgmToElement();
       render();
-      msg(L("bgmUploaded"));
+      msg(L("bgmUploaded"), "ok");
     });
     const bgmCtl = el("span");
     bgmCtl.style.cssText = "display:flex;gap:8px;align-items:center";
@@ -455,14 +665,14 @@ export function openSettings(
     bgmCtl.append(
       bgmState,
       makeButton(L("bgmUpload"), "small", () => bgmFile.click()),
-      ...(cfg.audio.bgm.ref ? [makeButton(L("bgmClear"), "small danger", () => { cfg.audio.bgm.ref = null; cfg.audio.bgm.enabled = false; render(); })] : []),
+      ...(cfg.audio.bgm.ref ? [makeButton(L("bgmClear"), "small danger", () => { cfg.audio.bgm.ref = null; cfg.audio.bgm.enabled = false; syncBgmToElement(); render(); msg(L("bgmNone"), "ok"); })] : []),
       bgmFile,
     );
     const textInput = el("input");
     textInput.type = "text";
     textInput.maxLength = 200;
     textInput.value = cfg.text.content;
-    textInput.addEventListener("input", () => (cfg.text.content = textInput.value));
+    textInput.addEventListener("input", () => { cfg.text.content = textInput.value; syncTextToElement(); refreshPreview(); });
     return group("groupPlayback", [
       row("fallbackMs", makeNumber(() => cfg.timing.fallbackMs, (v) => (cfg.timing.fallbackMs = Math.round(v)), 1000, 15000, 500)),
       row("hardLimitMs", makeNumber(() => cfg.timing.hardLimitMs, (v) => (cfg.timing.hardLimitMs = Math.round(v)), 2000, 30000, 500)),
@@ -478,20 +688,23 @@ export function openSettings(
         (v) => (cfg.loop = v as BootConfig["loop"]),
         L("loop"),
       )),
-      row("textContent", textInput),
+      row("textContent", textInput, "textVarsHint"),
       row("textPosition", makeDropdown(
         [
           { value: "bottom-center", label: L("posBottomCenter") },
           { value: "top-center", label: L("posTopCenter") },
           { value: "center", label: L("posCenter") },
+          { value: "top-left", label: L("posTopLeft") },
+          { value: "top-right", label: L("posTopRight") },
           { value: "bottom-left", label: L("posBottomLeft") },
+          { value: "bottom-right", label: L("posBottomRight") },
         ],
         () => cfg.text.position,
-        (v) => (cfg.text.position = v as BootConfig["text"]["position"]),
+        (v) => { cfg.text.position = v as BootConfig["text"]["position"]; syncTextToElement(); refreshPreview(); },
         L("textPosition"),
       )),
-      row("textFontSize", makeSlider(() => cfg.text.fontSize, (v) => (cfg.text.fontSize = v), 10, 48, 1, (v) => `${Math.round(v)}px`)),
-      row("textOpacity", makeSlider(() => cfg.text.opacity, (v) => (cfg.text.opacity = v), 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
+      row("textFontSize", makeSlider(() => cfg.text.fontSize, (v) => { cfg.text.fontSize = v; syncTextToElement(); refreshPreview(); }, 10, 48, 1, (v) => `${Math.round(v)}px`)),
+      row("textOpacity", makeSlider(() => cfg.text.opacity, (v) => { cfg.text.opacity = v; syncTextToElement(); refreshPreview(); }, 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
       row("textAlign", makeDropdown(
         [
           { value: "left", label: L("alignLeft") },
@@ -499,15 +712,31 @@ export function openSettings(
           { value: "right", label: L("alignRight") },
         ],
         () => cfg.text.align,
-        (v) => (cfg.text.align = v as BootConfig["text"]["align"]),
+        (v) => { cfg.text.align = v as BootConfig["text"]["align"]; syncTextToElement(); refreshPreview(); },
         L("textAlign"),
       )),
+      row("mediaFit", makeDropdown(
+        [
+          { value: "cover", label: L("fitCover") },
+          { value: "contain", label: L("fitContain") },
+          { value: "blur", label: L("fitBlur") },
+        ],
+        () => cfg.display.fit,
+        (v) => {
+          cfg.display.fit = v as BootConfig["display"]["fit"];
+          cfg.elements.forEach((e) => { if (e.kind !== "text" && e.kind !== "audio") e.fit = cfg.display.fit; });
+          refreshPreview();
+        },
+        L("mediaFit"),
+      ), "mediaFitHint"),
+      row("progressLine", makeToggle("progressLine", () => cfg.display.progressLine,
+        (v) => (cfg.display.progressLine = v), L("progressLine")), "progressLineHint"),
       row("videoSound", makeToggle("videoSound", () => cfg.audio.videoSound, (v) => (cfg.audio.videoSound = v), L("videoSound")), "audioGateHint"),
       row("volume", makeSlider(() => cfg.audio.volume, (v) => (cfg.audio.volume = v), 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
-      row("bgmEnabled", makeToggle("bgmEnabled", () => cfg.audio.bgm.enabled, (v) => (cfg.audio.bgm.enabled = v), L("bgmEnabled"))),
-      row("bgmVolume", makeSlider(() => cfg.audio.bgm.volume, (v) => (cfg.audio.bgm.volume = v), 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
+      row("bgmEnabled", makeToggle("bgmEnabled", () => cfg.audio.bgm.enabled, (v) => { cfg.audio.bgm.enabled = v; syncBgmToElement(); refreshPreview(); }, L("bgmEnabled"))),
+      row("bgmVolume", makeSlider(() => cfg.audio.bgm.volume, (v) => { cfg.audio.bgm.volume = v; syncBgmToElement(); refreshPreview(); }, 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
       row("bgmUpload", bgmCtl),
-    ]);
+    ], "playback");
   };
 
   const thumbUrl = (item: PlaylistItem) => item.source === "network"
@@ -517,22 +746,13 @@ export function openSettings(
   const assetsGroup = () => {
     const file = el("input");
     file.type = "file";
-    file.accept = "image/*,video/*,audio/*";
+    file.multiple = true;
+    file.accept = "image/gif,image/webp,image/png,image/jpeg,video/*,audio/*,.gif,.webp,.apng";
     file.hidden = true;
-    file.addEventListener("change", async () => {
-      const f = file.files?.[0];
-      if (!f) return;
-      const saved = await api.upload(f);
-      if (!saved) { msg(L("uploadFailed")); return; }
-      if (saved.kind === "audio") {
-        cfg.audio.bgm.ref = saved.id;
-        render();
-        msg(L("bgmUploaded"));
-        return;
-      }
-      cfg.playlist.push({ id: saved.id, kind: saved.kind, source: "local", ref: saved.id, durationMs: 4000, muted: true });
-      render();
-      msg(L("uploaded"));
+    file.addEventListener("change", () => {
+      const files = [...(file.files ?? [])];
+      file.value = "";
+      void handleUploadFiles(files);
     });
 
     const urlInput = el("input");
@@ -551,13 +771,14 @@ export function openSettings(
       ),
       makeButton(L("addNetwork"), "small", () => {
         const ref = urlInput.value.trim();
-        if (!isAllowedNetworkRef(ref)) { msg(L("networkInvalid")); return; }
+        if (!isAllowedNetworkRef(ref)) { msg(L("networkInvalid"), "err"); return; }
         cfg.playlist.push({
           id: `net-${Date.now().toString(36)}`, kind: networkKind, source: "network",
           ref, durationMs: 4000, muted: true,
         });
+        syncPlaylistToElements();
         render();
-        msg(L("networkAdded"));
+        msg(L("networkAdded"), "ok");
       }),
     );
 
@@ -567,16 +788,19 @@ export function openSettings(
       const div = el("div", "item");
       div.dataset.search = `${item.kind} ${item.source} ${searchText(lang(), "itemSound")} ${searchText(lang(), "itemDuration")}`;
       let thumb: HTMLElement;
+      // A6 懒加载：先不设 src，进视口才加载；多条视频不再同时 preload
       if (item.kind === "video") {
         const v = el("video", "thumb");
-        v.src = thumbUrl(item);
+        v.dataset.thumbSrc = thumbUrl(item);
+        v.dataset.thumbKind = "video";
         v.muted = true;
         v.playsInline = true;
-        v.preload = "metadata"; // poster 帧：浏览器取首帧
+        v.preload = "none";
         thumb = v;
       } else {
         const img = el("img", "thumb");
-        img.src = thumbUrl(item);
+        img.dataset.thumbSrc = thumbUrl(item);
+        img.dataset.thumbKind = "image";
         img.alt = "";
         img.loading = "lazy";
         thumb = img;
@@ -588,7 +812,7 @@ export function openSettings(
       }
       meta.append(
         el("div", "name", displayRef),
-        el("div", "kind", `${item.kind === "video" ? L("kindVideo") : L("kindImage")} · ${item.source === "network" ? L("network") : L("local")}`),
+        el("div", "kind", `${item.kind === "video" ? L("kindVideo") : item.animated ? L("kindAnimated") : L("kindImage")} · ${item.source === "network" ? L("network") : L("local")}`),
       );
       const dur = el("input");
       dur.type = "number";
@@ -598,26 +822,26 @@ export function openSettings(
       dur.setAttribute("aria-label", L("itemDuration"));
       dur.addEventListener("change", () => {
         const s = Number(dur.value);
-        if (Number.isFinite(s)) item.durationMs = Math.round(Math.min(60, Math.max(0.5, s)) * 1000);
+        if (Number.isFinite(s)) { item.durationMs = Math.round(Math.min(60, Math.max(0.5, s)) * 1000); syncPlaylistToElements(); refreshPreview(); }
         dur.value = String(item.durationMs / 1000);
       });
       const soundWrap = el("span", "sound");
       if (item.kind === "video") {
         soundWrap.append(
           el("span", "", L("itemSound")),
-          makeToggle(`sound-${item.id}`, () => !item.muted, (v) => (item.muted = !v), L("itemSound")),
+          makeToggle(`sound-${item.id}`, () => !item.muted, (v) => { item.muted = !v; syncPlaylistToElements(); refreshPreview(); }, L("itemSound")),
         );
       }
       const up = makeButton("↑", "small", () => {
         if (i === 0) return;
         [cfg.playlist[i - 1], cfg.playlist[i]] = [cfg.playlist[i], cfg.playlist[i - 1]];
-        render();
+        syncPlaylistToElements(); render(); msg(L("moved"), "ok");
       });
       up.title = L("moveUp"); up.disabled = i === 0;
       const down = makeButton("↓", "small", () => {
         if (i >= cfg.playlist.length - 1) return;
         [cfg.playlist[i + 1], cfg.playlist[i]] = [cfg.playlist[i], cfg.playlist[i + 1]];
-        render();
+        syncPlaylistToElements(); render(); msg(L("moved"), "ok");
       });
       down.title = L("moveDown"); down.disabled = i >= cfg.playlist.length - 1;
       let confirming = false;
@@ -625,18 +849,66 @@ export function openSettings(
         if (!confirming) {
           confirming = true;
           del.textContent = L("confirmDelete");
+          msg(L("confirmHint"));
           setTimeout(() => { confirming = false; del.textContent = L("deleteItem"); }, 3000);
           return;
         }
         let ok = true;
         if (item.source === "local") ok = await api.deleteAsset(item.ref); // 同步删 host 文件，不留孤儿
         cfg.playlist.splice(i, 1);
+        syncPlaylistToElements();
         render();
-        msg(ok ? L("deleted") : L("deleteFailed"));
+        msg(ok ? L("deleted") : L("deleteFailed"), ok ? "ok" : "err");
       });
       div.append(thumb, meta, dur, soundWrap, up, down, del);
       listBox.appendChild(div);
     });
+
+    // A6：IntersectionObserver 懒加载缩略图；视频取首帧截成图片后释放 video 元素
+    const loadThumb = (node: HTMLElement) => {
+      const src = node.dataset.thumbSrc;
+      if (!src || node.dataset.thumbLoaded) return;
+      node.dataset.thumbLoaded = "1";
+      if (node.dataset.thumbKind === "video") {
+        const v = node as HTMLVideoElement;
+        v.preload = "metadata";
+        v.addEventListener("loadeddata", () => {
+          try {
+            const canvas = document.createElement("canvas");
+            canvas.width = 112; canvas.height = 72;
+            const ctx2d = canvas.getContext("2d");
+            if (!ctx2d || !v.videoWidth) throw new Error("no-frame");
+            ctx2d.drawImage(v, 0, 0, canvas.width, canvas.height);
+            const img = el("img", "thumb");
+            img.alt = "";
+            img.src = canvas.toDataURL("image/jpeg", 0.7);
+            v.replaceWith(img);
+            try { v.removeAttribute("src"); v.load(); } catch { /* 已替换释放 video */ }
+          } catch {
+            v.pause(); // 截帧失败保留首帧画面（不摘 src 以免清帧），停播释放解码
+            v.preload = "none";
+          }
+        }, { once: true });
+        v.src = src;
+      } else {
+        (node as HTMLImageElement).src = src;
+      }
+    };
+    const thumbNodes = [...listBox.querySelectorAll<HTMLElement>("[data-thumb-src]")];
+    if (typeof IntersectionObserver === "function") {
+      thumbObserver?.disconnect();
+      thumbObserver = new IntersectionObserver((entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting) {
+            loadThumb(e.target as HTMLElement);
+            thumbObserver?.unobserve(e.target);
+          }
+        }
+      }, { rootMargin: "200px" });
+      thumbNodes.forEach((n) => thumbObserver?.observe(n));
+    } else {
+      thumbNodes.forEach(loadThumb); // 无 IO 的旧环境直接加载
+    }
 
     const cacheCtl = el("span");
     cacheCtl.style.cssText = "display:flex;gap:8px;align-items:center";
@@ -647,17 +919,20 @@ export function openSettings(
       usage,
       makeButton(L("clearCache"), "small", async () => {
         const r = await api.clearCache();
-        msg(r ? L("cacheCleared") : L("cacheClearFailed"));
+        msg(r ? L("cacheCleared") : L("cacheClearFailed"), r ? "ok" : "err");
         void refreshDiag();
       }),
       makeButton(L("cleanupOrphans"), "small", async () => {
-        const keepIds = cfg.playlist.filter((p) => p.source === "local").map((p) => p.ref);
+        const keepIds = [...new Set([
+          ...cfg.playlist.filter((p) => p.source === "local").map((p) => p.ref),
+          ...cfg.elements.filter((e) => e.source === "local" && e.ref).map((e) => e.ref as string),
+        ])];
         if (cfg.audio.bgm.ref && !/^https:\/\//i.test(cfg.audio.bgm.ref)) keepIds.push(cfg.audio.bgm.ref);
         const r: any = await api.cleanupOrphans(keepIds);
         if (r) {
           const n = typeof r.removed === "number" ? r.removed : typeof r.count === "number" ? r.count : null;
-          msg(n === null ? L("orphansCleaned") : `${L("orphansCleaned")}（${n}）`);
-        } else msg(L("orphansFailed"));
+          msg(n === null ? L("orphansCleaned") : `${L("orphansCleaned")}（${n}）`, "ok");
+        } else msg(L("orphansFailed"), "err");
       }),
     );
 
@@ -666,16 +941,224 @@ export function openSettings(
         const c = el("span");
         c.append(makeButton(L("uploadAsset"), "", () => file.click()), file);
         return c;
-      })(), "uploadHint"),
+      })(), "dropHint"),
       row("networkUrl", netCtl),
       row("cacheUsage", cacheCtl),
-    ]);
+    ], "assets");
     const card = wrap.querySelector(".card") as HTMLElement;
     const listRow = el("div");
     listRow.dataset.search = searchText(lang(), "groupAssets") + " " +
       searchText(lang(), "itemSound") + " " + searchText(lang(), "itemDuration") + " video image local network";
     listRow.appendChild(listBox);
     card.appendChild(listRow);
+    return wrap;
+  };
+
+  /* ---------- 元素编辑（类目：元素） ---------- */
+  const selectedEl = (): BootElement | null =>
+    cfg.elements.find((e) => e.id === selectedElementId) ?? cfg.elements[0] ?? null;
+  const elChanged = () => { deriveLegacyFromElements(cfg); refreshPreview(); };
+
+  const buildElementEditor = (box: HTMLElement) => {
+    const makeEl = el; // 工厂函数别名（下文 item 为当前元素）
+    box.innerHTML = "";
+    const item = selectedEl();
+    if (!item) { box.appendChild(el2Empty()); return; }
+    selectedElementId = item.id;
+    const head = makeEl("div", "gtitle", `${L("selectedElement")}：${kindLabel(item.kind)}`);
+    box.appendChild(head);
+    const card = makeEl("div", "card");
+    const rows: Node[] = [
+      row("elVisible", makeToggle(`elvis-${item.id}`, () => item.visible,
+        (v) => { item.visible = v; elChanged(); }, L("elVisible"))),
+      row("elX", makeSlider(() => item.x, (v) => { item.x = Math.round(v); elChanged(); }, 0, 100, 1, (v) => `${Math.round(v)}%`)),
+      row("elY", makeSlider(() => item.y, (v) => { item.y = Math.round(v); elChanged(); }, 0, 100, 1, (v) => `${Math.round(v)}%`)),
+      row("elW", makeSlider(() => item.w, (v) => { item.w = Math.round(v); elChanged(); }, 2, 100, 1, (v) => `${Math.round(v)}%`)),
+      row("elH", makeSlider(() => item.h, (v) => { item.h = Math.round(v); elChanged(); }, 2, 100, 1, (v) => `${Math.round(v)}%`)),
+      row("elRotation", makeSlider(() => item.rotation, (v) => { item.rotation = Math.round(v); elChanged(); }, -180, 180, 1, (v) => `${Math.round(v)}°`)),
+      row("elOpacity", makeSlider(() => item.opacity, (v) => { item.opacity = v; elChanged(); }, 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
+    ];
+    if (item.kind === "text") {
+      const contentInput = makeEl("input");
+      contentInput.type = "text"; contentInput.maxLength = 200; contentInput.value = item.content ?? "";
+      contentInput.addEventListener("input", () => { item.content = contentInput.value; elChanged(); });
+      const colorInput = makeEl("input");
+      colorInput.type = "color"; colorInput.value = item.color ?? "#f5f5f7";
+      colorInput.setAttribute("aria-label", L("elColor"));
+      colorInput.addEventListener("input", () => { item.color = colorInput.value; elChanged(); });
+      rows.push(
+        row("textContent", contentInput, "textVarsHint"),
+        row("textPosition", makeDropdown(
+          [
+            { value: "bottom-center", label: L("posBottomCenter") },
+            { value: "top-center", label: L("posTopCenter") },
+            { value: "center", label: L("posCenter") },
+            { value: "top-left", label: L("posTopLeft") },
+            { value: "top-right", label: L("posTopRight") },
+            { value: "bottom-left", label: L("posBottomLeft") },
+            { value: "bottom-right", label: L("posBottomRight") },
+          ],
+          () => {
+            const pos = (["top-left", "top-center", "top-right", "center", "bottom-left", "bottom-center", "bottom-right"] as const)
+              .find((p) => { const xy = textPositionToXY(p); return xy.x === item.x && xy.y === item.y; });
+            return pos ?? "bottom-center";
+          },
+          (v) => { const xy = textPositionToXY(v); item.x = xy.x; item.y = xy.y; elChanged(); render(); },
+          L("textPosition"),
+        )),
+        row("elColor", colorInput),
+        row("textFontSize", makeSlider(() => item.fontSize ?? 15, (v) => { item.fontSize = v; elChanged(); }, 10, 48, 1, (v) => `${Math.round(v)}px`)),
+        row("textAlign", makeDropdown(
+          [{ value: "left", label: L("alignLeft") }, { value: "center", label: L("alignCenter") }, { value: "right", label: L("alignRight") }],
+          () => item.align ?? "center",
+          (v) => { item.align = v as BootElement["align"]; elChanged(); },
+          L("textAlign"),
+        )),
+      );
+    } else {
+      if (item.kind !== "audio") rows.push(row("elPlayback", makeDropdown(
+        [{ value: "sequence", label: L("playbackSequence") }, { value: "always", label: L("playbackAlways") }],
+        () => item.playback,
+        (v) => { item.playback = v as BootElement["playback"]; elChanged(); },
+        L("elPlayback"),
+      )));
+      if (item.kind !== "audio") {
+        rows.push(row("mediaFit", makeDropdown(
+          [{ value: "cover", label: L("fitCover") }, { value: "contain", label: L("fitContain") }, { value: "blur", label: L("fitBlur") }],
+          () => item.fit ?? "cover",
+          (v) => { item.fit = v as BootElement["fit"]; elChanged(); render(); },
+          L("mediaFit"),
+        ), "mediaFitHint"));
+      }
+      if (item.kind === "image" || item.kind === "animated") {
+        rows.push(row("elDuration", makeNumber(
+          () => (item.durationMs ?? 4000) / 1000,
+          (v) => { item.durationMs = Math.round(v * 1000); elChanged(); }, 0.5, 60, 0.5)));
+      }
+      if (item.kind === "video" || item.kind === "audio") {
+        rows.push(
+          row("trimStart", makeNumber(
+            () => item.trimStartMs / 1000,
+            (v) => {
+              const start = Math.round(v * 1000);
+              if (item.trimEndMs !== null && item.trimEndMs <= start) { msg(L("trimInvalid"), "err"); return; }
+              item.trimStartMs = start; elChanged();
+            }, 0, 3600, 0.5), "trimHint"),
+          row("trimEnd", makeNumber(
+            () => (item.trimEndMs ?? 0) / 1000,
+            (v) => {
+              if (v > 0 && Math.round(v * 1000) <= item.trimStartMs) { msg(L("trimInvalid"), "err"); return; }
+              item.trimEndMs = v > 0 ? Math.round(v * 1000) : null; elChanged();
+            }, 0, 3600, 0.5)),
+          row("elSound", makeToggle(`elsound-${item.id}`, () => item.soundEnabled,
+            (v) => { item.soundEnabled = v; elChanged(); }, L("elSound")), "audioGateHint"),
+          row("elVolume", makeSlider(() => item.volume, (v) => { item.volume = v; elChanged(); }, 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)),
+        );
+      }
+    }
+    rows.forEach((r) => card.appendChild(r));
+    box.appendChild(card);
+  };
+  const el2Empty = () => el("div", "empty", L("emptyElements"));
+
+  const elementsGroup = () => {
+    const addCtl = el("span");
+    addCtl.style.cssText = "display:flex;gap:8px;align-items:center;flex-wrap:wrap";
+    addCtl.appendChild(makeButton(L("addTextElement"), "small", () => {
+      const created = makeTextElement({
+        id: `el-text-${Date.now().toString(36)}`, x: 50, y: 50, content: L("elText"),
+      });
+      cfg.elements.push(created);
+      selectedElementId = created.id;
+      elChanged(); render(); msg(L("elementAdded"), "ok");
+    }));
+    // 从已有素材引用添加媒体元素（图片/动图/视频/声音）
+    const refs: Array<{ kind: BootElement["kind"]; source: "local" | "network"; ref: string; label: string }> = [];
+    for (const item of cfg.playlist) {
+      refs.push({
+        kind: item.kind === "video" ? "video" : item.animated ? "animated" : "image",
+        source: item.source, ref: item.ref,
+        label: `${kindLabel(item.kind === "video" ? "video" : item.animated ? "animated" : "image")} · ${item.source === "network" ? L("network") : item.ref.slice(0, 18)}`,
+      });
+    }
+    if (cfg.audio.bgm.ref) {
+      refs.push({
+        kind: "audio", source: /^https:\/\//i.test(cfg.audio.bgm.ref) ? "network" : "local",
+        ref: cfg.audio.bgm.ref, label: `${L("elAudio")} · ${cfg.audio.bgm.ref.slice(0, 18)}`,
+      });
+    }
+    if (refs.length) {
+      addCtl.appendChild(makeDropdown(
+        [{ value: "", label: L("addMediaElement") },
+          ...refs.map((r, i) => ({ value: String(i), label: r.label }))],
+        () => "",
+        (v) => {
+          const r = refs[Number(v)];
+          if (!r) return;
+          const created = makeMediaElement(r.kind as Exclude<BootElement["kind"], "text">, r.source, r.ref, {
+            id: `el-${r.kind}-${Date.now().toString(36)}`,
+            x: 50, y: 50, w: r.kind === "audio" ? 14 : 46, h: r.kind === "audio" ? 9 : 46,
+            playback: "always", fit: cfg.display.fit,
+          });
+          cfg.elements.push(created);
+          selectedElementId = created.id;
+          elChanged(); render(); msg(L("elementAdded"), "ok");
+        },
+        L("addMediaElement"),
+      ));
+    }
+    const wrap = group("groupElements", [
+      row("addMediaElement", addCtl, refs.length ? "previewHint" : "noMediaToAdd"),
+    ], "elements");
+    const card = wrap.querySelector(".card") as HTMLElement;
+    const listBox = el("div");
+    listBox.id = "elementList";
+    if (!cfg.elements.length) listBox.appendChild(el2Empty());
+    cfg.elements.forEach((item, i) => {
+      const div = el("div", "elrow" + (item.id === selectedElementId ? " selected" : ""));
+      div.dataset.elementId = item.id;
+      div.dataset.search = `${item.kind} ${searchText(lang(), "groupElements")}`;
+      const snippet = item.kind === "text" ? (item.content ?? "") :
+        item.source === "network" ? L("network") : (item.ref ?? "").slice(0, 24);
+      const meta = el("span", "elmeta", `${kindLabel(item.kind)} · ${snippet}`);
+      const pick = makeButton(L("selectedElement"), "small", () => {
+        selectedElementId = item.id;
+        previewHandle?.setSelected(item.id);
+        render();
+      });
+      const up = makeButton("↑", "small", () => {
+        if (i >= cfg.elements.length - 1) return;
+        [cfg.elements[i + 1], cfg.elements[i]] = [cfg.elements[i], cfg.elements[i + 1]];
+        elChanged(); render();
+      });
+      up.title = L("layerUp"); up.disabled = i >= cfg.elements.length - 1;
+      const down = makeButton("↓", "small", () => {
+        if (i === 0) return;
+        [cfg.elements[i - 1], cfg.elements[i]] = [cfg.elements[i], cfg.elements[i - 1]];
+        elChanged(); render();
+      });
+      down.title = L("layerDown"); down.disabled = i === 0;
+      const dup = makeButton(L("duplicateElement"), "small", () => {
+        const copy: BootElement = JSON.parse(JSON.stringify(item));
+        copy.id = `${item.id}-copy-${Date.now().toString(36)}`.slice(0, 80);
+        copy.x = Math.min(100, copy.x + 4); copy.y = Math.min(100, copy.y + 4);
+        cfg.elements.splice(i + 1, 0, copy);
+        selectedElementId = copy.id;
+        elChanged(); render(); msg(L("elementAdded"), "ok");
+      });
+      const del = makeButton(L("deleteItem"), "small danger", () => {
+        cfg.elements.splice(i, 1);
+        if (selectedElementId === item.id) selectedElementId = cfg.elements[0]?.id ?? null;
+        elChanged(); render(); msg(L("elementDeleted"), "ok");
+      });
+      div.append(meta, pick, up, down, dup, del);
+      listBox.appendChild(div);
+    });
+    card.appendChild(listBox);
+    const editorBox = el("div");
+    editorBox.id = "elementEditor";
+    card.appendChild(editorBox);
+    buildElementEditor(editorBox);
     return wrap;
   };
 
@@ -686,71 +1169,147 @@ export function openSettings(
     return new TextEncoder().encode(String(v ?? ""));
   };
 
-  const pngAtSize = (size: number): Promise<Uint8Array> => new Promise((resolve, reject) => {
+  /* 自定义桌面图标状态（跨 render 保留；只存 object URL，不上传 host） */
+  let customIconUrl: string | null = null;
+
+  /** 任意图片源 → 指定边长 PNG（居中裁方形，自定义图标与内置 SVG 共用）。 */
+  const pngFromUrl = (url: string, size: number): Promise<Uint8Array> => new Promise((resolve, reject) => {
     const img = new Image();
-    const url = URL.createObjectURL(new Blob([canopySvgSource(512)], { type: "image/svg+xml" }));
     img.onload = () => {
       try {
         const canvas = document.createElement("canvas");
         canvas.width = size; canvas.height = size;
         const ctx2d = canvas.getContext("2d");
         if (!ctx2d) throw new Error("no-2d-context");
-        ctx2d.drawImage(img, 0, 0, size, size);
+        const side = Math.min(img.naturalWidth || size, img.naturalHeight || size);
+        const sx = ((img.naturalWidth || side) - side) / 2;
+        const sy = ((img.naturalHeight || side) - side) / 2;
+        ctx2d.drawImage(img, sx, sy, side, side, 0, 0, size, size);
         canvas.toBlob(async (blob) => {
-          URL.revokeObjectURL(url);
           if (!blob) { reject(new Error("toBlob-failed")); return; }
           resolve(new Uint8Array(await blob.arrayBuffer()));
         }, "image/png");
-      } catch (e) { URL.revokeObjectURL(url); reject(e); }
+      } catch (e) { reject(e); }
     };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("svg-load-failed")); };
+    img.onerror = () => reject(new Error("image-load-failed"));
     img.src = url;
   });
 
+  const iconPngs = async () => {
+    const sizes = [16, 24, 32, 48, 64, 128, 256, 512, 1024];
+    if (customIconUrl) {
+      return Promise.all(sizes.map(async (size) => ({ size, bytes: await pngFromUrl(customIconUrl as string, size) })));
+    }
+    const url = URL.createObjectURL(new Blob([canopySvgSource(512)], { type: "image/svg+xml" }));
+    try {
+      return await Promise.all(sizes.map(async (size) => ({ size, bytes: await pngFromUrl(url, size) })));
+    } finally { URL.revokeObjectURL(url); }
+  };
+
+  /** 直接下载单个 .ico：Windows 手动换桌面图标最短路径。 */
+  const downloadIco = async () => {
+    try {
+      const pngs = await iconPngs();
+      download(toBytes(buildIco(pngs.filter((x) => x.size <= 256))),
+        customIconUrl ? "dsh-custom-icon.ico" : "dsh-bootscreen.ico", "image/x-icon");
+      msg(L("icoDownloaded"), "ok");
+    } catch { msg(L("packFailed"), "err"); }
+  };
+
   const downloadIconPack = async () => {
     try {
-      const sizes = [16, 24, 32, 48, 64, 128, 256, 512, 1024];
-      const pngs = await Promise.all(sizes.map(async (size) => ({ size, bytes: await pngAtSize(size) })));
-      const ico = toBytes(buildIco(pngs.filter((p) => p.size <= 256)));
+      const pngs = await iconPngs();
+      const ico = toBytes(buildIco(pngs.filter((x) => x.size <= 256)));
       const icns = toBytes(buildIcns(pngs));
       const zip = buildStoreZip([
         { name: "icon.ico", data: ico },
         { name: "icon.icns", data: icns },
-        { name: "icon.svg", data: new TextEncoder().encode(canopySvgSource(512)) },
-        ...pngs.map((p) => ({ name: `png/icon-${p.size}.png`, data: p.bytes })),
+        ...(customIconUrl ? [] : [{ name: "icon.svg", data: new TextEncoder().encode(canopySvgSource(512)) }]),
+        ...pngs.map((x) => ({ name: `png/icon-${x.size}.png`, data: x.bytes })),
         { name: "windows-set-icon.ps1", data: toBytes(buildWindowsIconScript()) },
         { name: "windows-restore-icon.ps1", data: toBytes(buildWindowsIconRestoreScript()) },
       ]);
-      download(zip, "dsh-bootscreen-icons.zip", "application/zip");
-      msg(L("packDone"));
+      download(zip, customIconUrl ? "dsh-custom-icons.zip" : "dsh-bootscreen-icons.zip", "application/zip");
+      msg(L("packDone"), "ok");
     } catch {
-      msg(L("packFailed"));
+      msg(L("packFailed"), "err");
     }
   };
 
   const iconGroup = () => {
     const prev = el("div", "iconprev");
-    [16, 32, 64].forEach((size) => {
+    if (customIconUrl) {
       const fig = el("figure");
-      const holder = el("div");
-      holder.innerHTML = canopyIconSvg(size, "color");
-      fig.append(holder, el("figcaption", "", `${size}px`));
+      const img = el("img", "customprev");
+      img.src = customIconUrl;
+      img.alt = "";
+      fig.append(img, el("figcaption", "", L("customIcon")));
       prev.appendChild(fig);
+    } else {
+      [16, 32, 64].forEach((size) => {
+        const fig = el("figure");
+        const holder = el("div");
+        holder.innerHTML = canopyIconSvg(size, "color");
+        fig.append(holder, el("figcaption", "", `${size}px`));
+        prev.appendChild(fig);
+      });
+      const mono = el("figure");
+      const monoHolder = el("div");
+      monoHolder.innerHTML = canopyIconSvg(32, "mono");
+      mono.append(monoHolder, el("figcaption", "", "mono"));
+      prev.appendChild(mono);
+    }
+    const iconFile = el("input");
+    iconFile.type = "file";
+    iconFile.accept = "image/png,image/jpeg,image/webp,image/gif,image/svg+xml";
+    iconFile.hidden = true;
+    iconFile.addEventListener("change", () => {
+      const f = iconFile.files?.[0];
+      if (!f) return;
+      if (f.size > 10 * 1024 * 1024) { msg(L("customIconFailed"), "err"); return; }
+      const url = URL.createObjectURL(f);
+      const probe = new Image();
+      probe.onload = () => {
+        if (customIconUrl) URL.revokeObjectURL(customIconUrl);
+        customIconUrl = url;
+        render();
+        msg(L("customIconReady"), "ok");
+      };
+      probe.onerror = () => { URL.revokeObjectURL(url); msg(L("customIconFailed"), "err"); };
+      probe.src = url;
     });
-    const mono = el("figure");
-    const monoHolder = el("div");
-    monoHolder.innerHTML = canopyIconSvg(32, "mono");
-    mono.append(monoHolder, el("figcaption", "", "mono"));
-    prev.appendChild(mono);
-    return group("groupIcon", [
+    const customCtl = el("span");
+    customCtl.style.cssText = "display:flex;gap:8px;align-items:center;flex-wrap:wrap";
+    customCtl.append(
+      makeButton(L("customIconUpload"), "small", () => iconFile.click()),
+      ...(customIconUrl ? [makeButton(L("useBuiltinIcon"), "small", () => {
+        if (customIconUrl) URL.revokeObjectURL(customIconUrl);
+        customIconUrl = null;
+        render();
+        msg(L("builtinIconReady"), "ok");
+      })] : []),
+      iconFile,
+    );
+    const steps = el("div", "steps", L("iconSteps"));
+    steps.dataset.search = searchText(lang(), "iconSteps");
+    const wrap = group("groupIcon", [
       row("iconPreview", prev),
-      row("downloadPack", makeButton(L("downloadPack"), "", () => void downloadIconPack())),
-      row("downloadScript", makeButton(L("downloadScript"), "", () =>
-        download(toBytes(buildWindowsIconScript()), "dsh-bootscreen-set-icon.ps1", "text/plain")), "scriptRisk"),
-      row("downloadRestore", makeButton(L("downloadRestore"), "", () =>
-        download(toBytes(buildWindowsIconRestoreScript()), "dsh-bootscreen-restore-icon.ps1", "text/plain"))),
+      row("customIcon", customCtl, "customIconHint"),
+      row("downloadIco", makeButton(L("downloadIco"), "primary", () => downloadIco())),
+      row("downloadPack", makeButton(customIconUrl ? L("downloadCustomPack") : L("downloadPack"), "", () => downloadIconPack())),
+      row("downloadScript", makeButton(L("downloadScript"), "", () => {
+        download(toBytes(buildWindowsIconScript()), "dsh-bootscreen-set-icon.ps1", "text/plain");
+        msg(L("scriptDownloaded"), "ok");
+      }), "scriptRisk"),
+      row("downloadRestore", makeButton(L("downloadRestore"), "", () => {
+        download(toBytes(buildWindowsIconRestoreScript()), "dsh-bootscreen-restore-icon.ps1", "text/plain");
+        msg(L("restoreDownloaded"), "ok");
+      })),
       row("faviconSync", makeToggle("faviconSync", () => cfg.faviconSync, (v) => (cfg.faviconSync = v), L("faviconSync")), "faviconSyncHint"),
-    ]);
+    ], "icon");
+    const card = wrap.querySelector(".card") as HTMLElement;
+    card.insertBefore(steps, card.firstChild);
+    return wrap;
   };
 
   const dataGroup = () => {
@@ -761,36 +1320,44 @@ export function openSettings(
     importFile.addEventListener("change", async () => {
       const f = importFile.files?.[0];
       if (!f) return;
+      msg(L("working"));
       const imported = await api.importJson(await f.text());
-      if (imported) { cfg = imported; invalid = false; render(); msg(L("importOk")); }
-      else msg(L("importFailed"));
+      if (imported) { cfg = validateConfig(imported).config; selectedElementId = cfg.elements[0]?.id ?? null; invalid = false; render(); msg(L("importOk"), "ok"); }
+      else msg(L("importFailed"), "err");
     });
     let confirmingReset = false;
     const resetBtn = makeButton(L("restoreDefault"), "danger", async () => {
       if (!confirmingReset) {
         confirmingReset = true;
         resetBtn.textContent = L("confirmRestore");
+        msg(L("confirmHint"));
         setTimeout(() => { confirmingReset = false; resetBtn.textContent = L("restoreDefault"); }, 3000);
         return;
       }
       const fresh = await api.reset();
-      cfg = fresh ?? defaultConfig();
+      cfg = validateConfig(fresh ?? defaultConfig()).config;
+      selectedElementId = cfg.elements[0]?.id ?? null;
       invalid = false;
       render();
-      msg(L("restored"));
+      msg(L("restored"), "ok");
     });
     const diagBox = el("div");
     diagBox.id = "diagBox";
     const wrap = group("groupData", [
-      row("exportConfig", makeButton(L("exportConfig"), "", () =>
-        download(exportConfig(collect()), "dsh-bootscreen-config.json", "application/json"))),
+      row("exportConfig", makeButton(L("exportConfig"), "", () => {
+        download(exportConfig(collect()), "dsh-bootscreen-config.json", "application/json");
+        msg(L("exported"), "ok");
+      })),
       row("importConfig", (() => {
         const c = el("span");
         c.append(makeButton(L("importConfig"), "", () => importFile.click()), importFile);
         return c;
       })()),
       row("restoreDefault", resetBtn),
-      row("diagnostics", makeButton(L("refreshDiagnostics"), "small", () => void refreshDiag())),
+      row("diagnostics", makeButton(L("refreshDiagnostics"), "small", async () => {
+        await refreshDiag();
+        msg(diag ? L("diagRefreshed") : L("diagUnavailable"), diag ? "ok" : "err");
+      })),
       row("copyDiagnostics", makeButton(L("copyDiagnostics"), "small", () => {
         void copyText(JSON.stringify(sanitizeDiagnostics(diag, {
           entryStatus: api.entryStatus(),
@@ -799,7 +1366,7 @@ export function openSettings(
       })),
       row("copyProbe", makeButton(L("copyProbe"), "small", () =>
         void copyText(JSON.stringify(api.entryProbe(), null, 2)))),
-    ]);
+    ], "data");
     const card = wrap.querySelector(".card") as HTMLElement;
     const diagRow = el("div");
     diagRow.dataset.search = searchText(lang(), "diagnostics") + " " + searchText(lang(), "logTail");
@@ -811,8 +1378,21 @@ export function openSettings(
   const aboutGroup = () => {
     const p = el("div", "empty", L("aboutText"));
     p.dataset.search = searchText(lang(), "aboutText");
-    const wrap = group("groupAbout", []);
-    (wrap.querySelector(".card") as HTMLElement).appendChild(p);
+    const wrap = group("groupAbout", [], "about");
+    const card = wrap.querySelector(".card") as HTMLElement;
+    card.appendChild(p);
+    /* 更新指引：裸 Git URL 重装会因依赖规格未变化被安装器拒绝，必须带版本标签 */
+    const ver = sanitizeDiagnostics(diag).version;
+    const updateUrl = "https://github.com/Mougic/dsh-bootscreen.git#v" + (ver ?? VERSION);
+    const hint = el("div", "empty", L("updateHint"));
+    hint.dataset.search = searchText(lang(), "updateHint") + " " + searchText(lang(), "updateTitle");
+    card.appendChild(hint);
+    const urlRow = el("div", "row");
+    urlRow.dataset.search = hint.dataset.search;
+    const urlText = el("span", "", updateUrl);
+    urlText.style.wordBreak = "break-all";
+    urlRow.append(urlText, makeButton(L("copyUpdateUrl"), "small", () => void copyText(updateUrl)));
+    card.appendChild(urlRow);
     return wrap;
   };
 
@@ -847,26 +1427,56 @@ export function openSettings(
     updateDiagUI();
   };
 
-  /* ---------- 渲染 / 搜索 ---------- */
+  /* ---------- 类目钻入导航 + 实时预览画布 + 搜索 ---------- */
   let searchQuery = "";
-  const applySearch = () => {
+  const CATEGORIES: Array<{ id: string; title: I18nKey; hint: I18nKey; value: () => string }> = [
+    { id: "elements", title: "groupElements", hint: "catHintElements", value: () => String(cfg.elements.length) },
+    { id: "playback", title: "groupPlayback", hint: "catHintPlayback", value: () => `${cfg.timing.fallbackMs / 1000}s` },
+    { id: "assets", title: "groupAssets", hint: "catHintAssets", value: () => String(cfg.playlist.length) },
+    { id: "general", title: "groupGeneral", hint: "catHintGeneral", value: () => cfg.entryMode === "never" ? "Alt+Shift+B" : L("entryAlways") },
+    { id: "icon", title: "groupIcon", hint: "catHintIcon", value: () => "" },
+    { id: "data", title: "groupData", hint: "catHintData", value: () => "" },
+    { id: "about", title: "groupAbout", hint: "catHintAbout", value: () => `v${VERSION}` },
+  ];
+  const applyView = () => {
     const q = searchQuery.trim().toLowerCase();
+    const catList = root.querySelector(".catlist") as HTMLElement | null;
+    const backBar = root.querySelector(".backbar") as HTMLElement | null;
+    if (catList) catList.style.display = !q && view === "home" ? "" : "none";
+    if (backBar) backBar.style.display = !q && view !== "home" ? "" : "none";
     let anyVisible = false;
     root.querySelectorAll<HTMLElement>("[data-group]").forEach((g) => {
-      let groupVisible = false;
-      g.querySelectorAll<HTMLElement>("[data-search]").forEach((r) => {
-        const hit = !q || (r.dataset.search || "").includes(q);
-        r.style.display = hit ? "" : "none";
-        if (hit) groupVisible = true;
-      });
-      g.style.display = groupVisible ? "" : "none";
-      if (groupVisible) anyVisible = true;
+      if (q) {
+        // 搜索时跨类目平铺命中行（类目钻入不挡搜索）
+        let groupVisible = false;
+        g.querySelectorAll<HTMLElement>("[data-search]").forEach((r) => {
+          const hit = (r.dataset.search || "").includes(q);
+          r.style.display = hit ? "" : "none";
+          if (hit) groupVisible = true;
+        });
+        g.style.display = groupVisible ? "" : "none";
+        if (groupVisible) anyVisible = true;
+      } else {
+        g.querySelectorAll<HTMLElement>("[data-search]").forEach((r) => { r.style.display = ""; });
+        const show = view !== "home" && g.dataset.cat === view;
+        g.style.display = show ? "" : "none";
+        if (show) anyVisible = true;
+      }
     });
     const nr = root.querySelector(".noresult") as HTMLElement | null;
-    if (nr) nr.style.display = anyVisible ? "none" : "block";
+    if (nr) nr.style.display = q && !anyVisible ? "block" : "none";
+    const backTitle = root.querySelector(".backtitle") as HTMLElement | null;
+    if (backTitle) {
+      const cat = CATEGORIES.find((c) => c.id === view);
+      backTitle.textContent = cat ? L(cat.title) : "";
+    }
   };
+  const applySearch = applyView;
 
   const render = () => {
+    thumbObserver?.disconnect();
+    thumbObserver = null;
+    previewHandle?.destroy(); previewHandle = null;
     toggleRegistry.length = 0;
     closeDropdown = null;
     root.innerHTML = "";
@@ -876,6 +1486,24 @@ export function openSettings(
     scrim.addEventListener("click", close);
     const sheet = el("div", "sheet");
     sheet.setAttribute("role", "dialog");
+    sheet.addEventListener("dragover", (e) => {
+      if (e.dataTransfer?.types.includes("Files")) {
+        e.preventDefault();
+        sheet.classList.add("dropping");
+      }
+    });
+    sheet.addEventListener("dragleave", () => sheet.classList.remove("dropping"));
+    sheet.addEventListener("drop", (e) => {
+      sheet.classList.remove("dropping");
+      const files = [...(e.dataTransfer?.files ?? [])];
+      if (files.length) {
+        e.preventDefault();
+        void handleUploadFiles(files);
+      }
+    });
+    // 任意设置改动实时反映预览画布（控件 setter 已同步元素，这里兜底刷新）
+    sheet.addEventListener("input", () => queueMicrotask(refreshPreview));
+    sheet.addEventListener("click", () => setTimeout(refreshPreview, 0));
     sheet.setAttribute("aria-label", L("appName"));
     const head = el("div", "head");
     const mark = el("span", "mark");
@@ -888,31 +1516,62 @@ export function openSettings(
         el("span", "", L("invalidBanner")),
         makeButton(L("restoreDefault"), "small primary", async () => {
           const fresh = await api.reset();
-          cfg = fresh ?? defaultConfig();
+          cfg = validateConfig(fresh ?? defaultConfig()).config;
+          selectedElementId = cfg.elements[0]?.id ?? null;
           invalid = false;
           render();
-          msg(L("restored"));
+          msg(L("restored"), "ok");
         }),
       );
       sheet.appendChild(banner);
     }
+    /* 顶部实时预览画布：与启动层共用 renderElements（所见即所得），可拖动/缩放/旋转/双击改字 */
+    const previewWrap = el("div", "previewwrap");
+    previewWrap.appendChild(el("div", "previewlabel", L("previewCanvas")));
+    const previewCanvas = el("div", "previewcanvas");
+    previewCanvas.setAttribute("aria-label", L("previewCanvas"));
+    previewWrap.appendChild(previewCanvas);
+    previewWrap.appendChild(el("div", "previewhint", L("previewHint")));
+    sheet.appendChild(previewWrap);
+
     const search = el("input", "search");
     search.type = "search";
     search.placeholder = L("searchPlaceholder");
     search.value = searchQuery;
-    search.addEventListener("input", () => { searchQuery = search.value; applySearch(); });
+    search.addEventListener("input", () => { searchQuery = search.value; applyView(); });
     sheet.appendChild(search);
-    sheet.append(generalGroup(), playbackGroup(), assetsGroup(), iconGroup(), dataGroup(), aboutGroup());
+
+    /* 类目列表（简洁高级：具体选择点进类目再操作） */
+    const catList = el("nav", "catlist");
+    catList.setAttribute("aria-label", L("searchPlaceholder"));
+    for (const cat of CATEGORIES) {
+      const btn = el("button", "catrow");
+      btn.type = "button";
+      btn.dataset.catNav = cat.id;
+      const main = el("span", "catmain", L(cat.title));
+      main.appendChild(el("span", "cathint", L(cat.hint)));
+      btn.append(main, el("span", "catval", cat.value()), el("span", "chev", "›"));
+      btn.addEventListener("click", () => { view = cat.id; applyView(); sheet.scrollTop = 0; });
+      catList.appendChild(btn);
+    }
+    sheet.appendChild(catList);
+    const backBar = el("div", "backbar");
+    const backBtn = el("button", "backbtn", `‹ ${L("back")}`);
+    backBtn.type = "button";
+    backBtn.addEventListener("click", () => { view = "home"; render(); });
+    backBar.append(backBtn, el("span", "backtitle", ""));
+    sheet.appendChild(backBar);
+
+    sheet.append(elementsGroup(), playbackGroup(), assetsGroup(), generalGroup(), iconGroup(), dataGroup(), aboutGroup());
     sheet.appendChild(el("div", "noresult", L("noResults")));
     const bar = el("div", "bar");
     bar.append(
       makeButton(L("save"), "primary", async () => {
         const ok = await api.save(collect());
         if (ok) invalid = false;
-        msg(ok ? L("saved") : L("saveFailed"));
+        msg(ok ? L("saved") : L("saveFailed"), ok ? "ok" : "err");
       }),
       makeButton(L("preview"), "", async () => {
-        // 预览时收起 sheet（P0-4），预览结束恢复
         host.style.display = "none";
         try {
           await Promise.race([
@@ -928,7 +1587,44 @@ export function openSettings(
     msgEl = el("div", "msg");
     sheet.appendChild(msgEl);
     root.append(style, scrim, sheet);
-    applySearch();
+
+    // 挂载实时预览（编辑模式不出声；拖动直接改元素坐标，结束刷新编辑控件）
+    previewHandle = renderElements(previewCanvas, cfg, {
+      editable: true,
+      selectedId: selectedElementId,
+      pinnedSequenceId: selectedElementId,
+      onSelect: (id) => {
+        selectedElementId = id;
+        if (view === "home" && !searchQuery.trim()) { view = "elements"; applyView(); }
+        root.querySelectorAll<HTMLElement>(".elrow").forEach((r) =>
+          r.classList.toggle("selected", r.dataset.elementId === id));
+        const box = root.querySelector("#elementEditor") as HTMLElement | null;
+        if (box) buildElementEditor(box);
+      },
+      onChange: () => { deriveLegacyFromElements(cfg); },
+      onChangeEnd: () => { deriveLegacyFromElements(cfg); render(); },
+      onEditText: (item) => {
+        previewCanvas.querySelector(".previewedit")?.remove();
+        const input = el("input", "previewedit");
+        input.type = "text"; input.maxLength = 200; input.value = item.content ?? "";
+        input.setAttribute("aria-label", L("editTextContent"));
+        const commit = () => {
+          item.content = input.value;
+          deriveLegacyFromElements(cfg);
+          input.remove();
+          render();
+        };
+        input.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") commit();
+          if (e.key === "Escape") { e.stopPropagation(); input.remove(); }
+        });
+        input.addEventListener("blur", commit);
+        input.addEventListener("pointerdown", (e) => e.stopPropagation());
+        previewCanvas.appendChild(input);
+        input.focus(); input.select();
+      },
+    });
+    applyView();
     updateDiagUI();
   };
 

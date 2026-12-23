@@ -1,7 +1,12 @@
-// config.ts — 配置 schema、默认值、校验/钳制、导入导出、恢复默认（纯逻辑）
+// config.ts — 配置 schema v2（元素模型）、默认值、校验/钳制、旧配置迁移、导入导出（纯逻辑）
+// v2 元素模型：elements 为权威展示模型（文字/图片/动图/视频/声音同屏组合）；
+// playlist/text/audio.bgm/display.fit 保留为兼容派生字段（旧 client/host 诊断/清孤儿仍可读），
+// 由 elements 派生回写。v1（无 elements）自动迁移：播放列表→sequence 媒体元素（逐条轮播语义不变）、
+// 文字→text 元素（位置预设→x/y）、背景音乐→audio 元素。导入 v1/v2 均可，导出恒 v2。
 export type LoopMode = "list" | "single" | "once";
 export type Language = "zh-CN" | "en";
-/** 设置入口档位：auto=官方设置子按钮注入成功则隐藏悬浮按钮、失败自动出现；always=悬浮按钮常显；never=不显示悬浮按钮。 */
+/** 悬浮入口档位：never=默认不显示（官方「天幕」子按钮 + Alt+Shift+B 为主入口）；
+ *  always=悬浮按钮常显（设置里开启）；auto=官方子按钮注入失败时才回退显示（v2 显式保留）。 */
 export type EntryMode = "auto" | "always" | "never";
 export type TextPosition =
   | "top-left" | "top-center" | "top-right"
@@ -12,6 +17,9 @@ export const TEXT_POSITIONS: readonly TextPosition[] = [
   "top-left", "top-center", "top-right", "center", "bottom-left", "bottom-center", "bottom-right",
 ];
 export const TEXT_ALIGNS: readonly TextAlign[] = ["left", "center", "right"];
+/** 素材填充：cover 裁切铺满 / contain 完整显示 / blur 完整显示+模糊垫底（图片）。 */
+export type MediaFit = "cover" | "contain" | "blur";
+export const MEDIA_FITS: readonly MediaFit[] = ["cover", "contain", "blur"];
 export interface PlaylistItem {
   id: string;
   kind: "video" | "image";
@@ -19,39 +27,128 @@ export interface PlaylistItem {
   ref: string;
   durationMs: number;
   muted: boolean;
+  /** 动图（GIF/动画 WebP/APNG）；旧配置缺省为静态图。 */
+  animated?: boolean;
 }
+
+/** 元素类型：文字/图片/动图/视频/声音。动图与图片同走 <img> 原生逐帧，单列便于编辑器区分。 */
+export type ElementKind = "text" | "image" | "animated" | "video" | "audio";
+export const ELEMENT_KINDS: readonly ElementKind[] = ["text", "image", "animated", "video", "audio"];
+/** sequence=轮播组（同一时刻只展示一条，旧播放列表语义）；always=常驻同屏组合。 */
+export type ElementPlayback = "sequence" | "always";
+export interface BootElement {
+  id: string;
+  kind: ElementKind;
+  /** 中心点坐标，画布百分比 0–100（预览拖动与启动层共用，所见即所得）。 */
+  x: number; y: number;
+  /** 尺寸，画布百分比（宽 2–100、高 2–100）；文字高为最小高度语义，内容可撑高。 */
+  w: number; h: number;
+  /** 旋转角度 -180–180。 */
+  rotation: number;
+  opacity: number;
+  visible: boolean;
+  playback: ElementPlayback;
+  // 文字
+  content?: string;
+  color?: string;
+  fontSize?: number;
+  align?: TextAlign;
+  // 媒体引用（image/animated/video/audio）
+  source?: "local" | "network";
+  ref?: string;
+  fit?: MediaFit;
+  /** 图片/动图停留（sequence）或重播周期（always 动图）；毫秒。 */
+  durationMs?: number;
+  /** 音视频裁剪起止（毫秒）：播放时 seek 到起点、到终点停/推进/循环，不改源文件。
+   *  trimEndMs=null 表示到结尾。边界：seek 精度受关键帧/解码器影响，非帧精确剪辑。 */
+  trimStartMs: number;
+  trimEndMs: number | null;
+  /** 声音元素/视频原声开关，默认关；与总开关/音量/安全模式构成与门（默认静音不破）。 */
+  soundEnabled: boolean;
+  volume: number;
+}
+export const MAX_ELEMENTS = 50;
+
 export interface BootConfig {
-  schemaVersion: 1;
+  schemaVersion: 2;
   enabled: boolean;
   safeMode: boolean;
   language: Language;
   entryMode: EntryMode;
-  /** 与 entryMode 同步的兼容字段（旧 client 只认它）：entryMode!=="never" 时为 true。 */
+  /** 与 entryMode 同步的兼容字段：entryMode!=="never" 时为 true。 */
   showSettingsEntry: boolean;
-  /** 页内 favicon/标题同步，默认关（不动宿主页面元素，除非用户显式开启）。 */
   faviconSync: boolean;
   timing: { fallbackMs: number; hardLimitMs: number; minShowMs: number; fadeOutMs: number };
+  elements: BootElement[];
   playlist: PlaylistItem[];
   loop: LoopMode;
   audio: { volume: number; videoSound: boolean; bgm: { enabled: boolean; ref: string | null; volume: number } };
   text: { content: string; position: TextPosition; fontSize: number; opacity: number; align: TextAlign };
+  display: { fit: MediaFit; progressLine: boolean };
   cache: { enabled: boolean; maxBytes: number };
   readiness: { domSelectors: string[]; probeIntervalMs: number };
 }
 
+/** 文字位置预设 → 元素中心坐标（与旧 overlay 定位近似一致）。 */
+export function textPositionToXY(position: string): { x: number; y: number } {
+  switch (position) {
+    case "top-left": return { x: 18, y: 12 };
+    case "top-center": return { x: 50, y: 12 };
+    case "top-right": return { x: 82, y: 12 };
+    case "center": return { x: 50, y: 58 };
+    case "bottom-left": return { x: 18, y: 88 };
+    case "bottom-right": return { x: 82, y: 88 };
+    case "bottom-center":
+    default: return { x: 50, y: 86 };
+  }
+}
+/** 元素坐标 → 最近位置预设（派生兼容字段用）。 */
+export function xyToTextPosition(x: number, y: number): TextPosition {
+  let best: TextPosition = "bottom-center"; let bestD = Infinity;
+  for (const pos of TEXT_POSITIONS) {
+    const p = textPositionToXY(pos);
+    const d = (p.x - x) ** 2 + (p.y - y) ** 2;
+    if (d < bestD) { bestD = d; best = pos; }
+  }
+  return best;
+}
+
+export function makeTextElement(over: Partial<BootElement> = {}): BootElement {
+  return {
+    id: "el-text", kind: "text", x: 50, y: 86, w: 70, h: 10, rotation: 0, opacity: 0.85,
+    visible: true, playback: "always", content: "正在启动 DSH…", color: "#f5f5f7",
+    fontSize: 15, align: "center", trimStartMs: 0, trimEndMs: null, soundEnabled: false, volume: 0,
+    ...over,
+  };
+}
+export function makeMediaElement(
+  kind: Exclude<ElementKind, "text">, source: "local" | "network", ref: string,
+  over: Partial<BootElement> = {},
+): BootElement {
+  return {
+    id: `el-${ref.slice(0, 40)}`, kind, x: 50, y: 50, w: 100, h: 100, rotation: 0, opacity: 1,
+    visible: true, playback: kind === "audio" ? "always" : "sequence",
+    source, ref, fit: "cover", durationMs: 4000,
+    trimStartMs: 0, trimEndMs: null, soundEnabled: false, volume: 0,
+    ...over,
+  };
+}
+
 export const DEFAULT_CONFIG: BootConfig = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   enabled: true,
   safeMode: false,
   language: "zh-CN",
-  entryMode: "auto",
-  showSettingsEntry: true,
+  entryMode: "never", // 悬浮入口默认不显示：官方子按钮 + Alt+Shift+B 为主入口
+  showSettingsEntry: false,
   faviconSync: false,
   timing: { fallbackMs: 4000, hardLimitMs: 8000, minShowMs: 600, fadeOutMs: 320 },
+  elements: [makeTextElement()],
   playlist: [],
   loop: "list",
   audio: { volume: 0, videoSound: false, bgm: { enabled: false, ref: null, volume: 0 } },
   text: { content: "正在启动 DSH…", position: "bottom-center", fontSize: 15, opacity: 0.85, align: "center" },
+  display: { fit: "cover", progressLine: true },
   cache: { enabled: true, maxBytes: 200 * 1024 * 1024 },
   readiness: { domSelectors: [], probeIntervalMs: 250 },
 };
@@ -63,10 +160,206 @@ export function defaultConfig(): BootConfig {
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
+const numOr = (v: unknown, fallback: number) =>
+  typeof v === "number" && Number.isFinite(v) ? v : fallback;
+
+/** 颜色校验：#rgb / #rrggbb（小写归一化），非法返回 null。 */
+export function normalizeColor(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const m = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(v.trim());
+  if (!m) return null;
+  const hex = m[1].toLowerCase();
+  return "#" + (hex.length === 3 ? [...hex].map((c) => c + c).join("") : hex);
+}
+
+/** 裁剪区间校验：起点 ≥0；终点 null=到结尾，否则必须 > 起点。 */
+export function isValidTrim(startMs: number, endMs: number | null): boolean {
+  if (!Number.isFinite(startMs) || startMs < 0) return false;
+  if (endMs === null) return true;
+  return Number.isFinite(endMs) && endMs > startMs;
+}
+
+/** 旧配置（v1：文字+播放列表+BGM）→ 元素数组。顺序：媒体轮播组在下、声音、文字在上。 */
+export function migrateLegacyToElements(cfg: BootConfig): BootElement[] {
+  const els: BootElement[] = cfg.playlist.map((item) => makeMediaElement(
+    item.kind === "video" ? "video" : item.animated ? "animated" : "image",
+    item.source, item.ref,
+    {
+      id: `el-${item.id}`.slice(0, 80),
+      fit: cfg.display.fit, durationMs: item.durationMs,
+      soundEnabled: item.kind === "video" ? !item.muted : false,
+      volume: item.kind === "video" && !item.muted ? Math.max(cfg.audio.volume, 0) : 0,
+    },
+  ));
+  if (cfg.audio.bgm.ref) {
+    els.push(makeMediaElement("audio", /^https:\/\//i.test(cfg.audio.bgm.ref) ? "network" : "local",
+      cfg.audio.bgm.ref, {
+        id: "el-bgm", x: 92, y: 8, w: 12, h: 8,
+        soundEnabled: cfg.audio.bgm.enabled, volume: cfg.audio.bgm.volume,
+      }));
+  }
+  const xy = textPositionToXY(cfg.text.position);
+  els.push(makeTextElement({
+    x: xy.x, y: xy.y, content: cfg.text.content, fontSize: cfg.text.fontSize,
+    opacity: cfg.text.opacity, align: cfg.text.align,
+  }));
+  return els;
+}
+
+/** elements → 兼容派生字段（playlist/text/bgm/display.fit/showSettingsEntry）原地回写。 */
+export function deriveLegacyFromElements(cfg: BootConfig): BootConfig {
+  cfg.playlist = cfg.elements
+    .filter((e) => e.playback === "sequence" && e.kind !== "text" && e.kind !== "audio" && e.ref)
+    .map((e) => ({
+      id: e.id.replace(/^el-/, "") || e.id,
+      kind: e.kind === "video" ? "video" as const : "image" as const,
+      source: e.source ?? "local", ref: e.ref as string,
+      durationMs: e.durationMs ?? 4000,
+      muted: !(e.kind === "video" && e.soundEnabled),
+      animated: e.kind === "animated",
+    }));
+  const text = cfg.elements.find((e) => e.kind === "text");
+  if (text) {
+    cfg.text = {
+      content: text.content ?? "", position: xyToTextPosition(text.x, text.y),
+      fontSize: text.fontSize ?? 15, opacity: text.opacity, align: text.align ?? "center",
+    };
+  }
+  const bgm = cfg.elements.find((e) => e.kind === "audio");
+  cfg.audio.bgm = bgm && bgm.ref
+    ? { enabled: bgm.soundEnabled, ref: bgm.ref, volume: bgm.volume }
+    : { enabled: false, ref: null, volume: 0 };
+  const firstMedia = cfg.elements.find((e) => e.kind !== "text" && e.kind !== "audio" && e.fit);
+  if (firstMedia?.fit) cfg.display.fit = firstMedia.fit;
+  cfg.showSettingsEntry = cfg.entryMode !== "never";
+  return cfg;
+}
+
+
+/** 兼容旧代码直改 legacy 字段：input 的 text/playlist/bgm/fit 与 elements 派生值不一致时，
+ *  视为旧字段编辑并应用回元素。设置页保存/导出前已 deriveLegacyFromElements，元素编辑不被回滚。 */
+function applyLegacyDiffs(cfg: BootConfig, input: Record<string, unknown>): void {
+  const before = JSON.parse(JSON.stringify(cfg)) as BootConfig;
+  deriveLegacyFromElements(before);
+  if (isObj(input.text)) {
+    const t = cfg.text;
+    const diff = t.content !== before.text.content || t.fontSize !== before.text.fontSize ||
+      t.opacity !== before.text.opacity || t.align !== before.text.align ||
+      t.position !== before.text.position;
+    if (diff) {
+      let el = cfg.elements.find((e) => e.kind === "text");
+      if (!el) { el = makeTextElement(); cfg.elements.push(el); }
+      el.content = t.content; el.fontSize = t.fontSize; el.opacity = t.opacity; el.align = t.align;
+      if (t.position !== before.text.position) {
+        const xy = textPositionToXY(t.position); el.x = xy.x; el.y = xy.y;
+      }
+    }
+  }
+  if (Array.isArray(input.playlist) &&
+      JSON.stringify(cfg.playlist) !== JSON.stringify(before.playlist)) {
+    const seq: BootElement[] = cfg.playlist.map((item) => {
+      const kind = item.kind === "video" ? "video" as const : item.animated ? "animated" as const : "image" as const;
+      const found = cfg.elements.find((e) => e.id === `el-${item.id}`) ??
+        cfg.elements.find((e) => e.playback === "sequence" && e.ref === item.ref && e.kind === kind);
+      if (found) {
+        Object.assign(found, {
+          kind, source: item.source, ref: item.ref, durationMs: item.durationMs,
+          soundEnabled: item.kind === "video" ? !item.muted : false, playback: "sequence" as const,
+        });
+        return found;
+      }
+      return makeMediaElement(kind, item.source, item.ref, {
+        id: `el-${item.id}`.slice(0, 80), fit: cfg.display.fit, durationMs: item.durationMs,
+        soundEnabled: item.kind === "video" ? !item.muted : false,
+      });
+    });
+    const rest = cfg.elements.filter((e) => !seq.includes(e) &&
+      !(e.playback === "sequence" && e.kind !== "text" && e.kind !== "audio"));
+    cfg.elements = [...seq, ...rest];
+  }
+  if (isObj(input.audio) && isObj(input.audio.bgm) &&
+      JSON.stringify(cfg.audio.bgm) !== JSON.stringify(before.audio.bgm)) {
+    const idx = cfg.elements.findIndex((e) => e.kind === "audio");
+    if (!cfg.audio.bgm.ref) { if (idx >= 0) cfg.elements.splice(idx, 1); }
+    else if (idx >= 0) {
+      Object.assign(cfg.elements[idx], {
+        source: /^https:\/\//i.test(cfg.audio.bgm.ref) ? "network" : "local",
+        ref: cfg.audio.bgm.ref, soundEnabled: cfg.audio.bgm.enabled, volume: cfg.audio.bgm.volume,
+      });
+    } else {
+      cfg.elements.push(makeMediaElement("audio",
+        /^https:\/\//i.test(cfg.audio.bgm.ref) ? "network" : "local", cfg.audio.bgm.ref, {
+          id: "el-bgm", x: 92, y: 8, w: 12, h: 8,
+          soundEnabled: cfg.audio.bgm.enabled, volume: cfg.audio.bgm.volume,
+        }));
+    }
+  }
+  if (isObj(input.display) && cfg.display.fit !== before.display.fit) {
+    cfg.elements.forEach((e) => { if (e.kind !== "text" && e.kind !== "audio") e.fit = cfg.display.fit; });
+  }
+}
 
 export interface ValidateResult { ok: boolean; config: BootConfig; errors: string[] }
 
-/** 校验并归一化。未知字段忽略；数值钳制；类型错误记 errors 且 ok=false（导入时整份拒绝）。 */
+function validateElement(raw: unknown, i: number, errors: string[]): BootElement | null {
+  if (!isObj(raw)) { errors.push(`elements[${i}]:not-object`); return null; }
+  if (!(ELEMENT_KINDS as readonly string[]).includes(raw.kind as string)) {
+    errors.push(`elements[${i}].kind:invalid`); return null;
+  }
+  const kind = raw.kind as ElementKind;
+  const el: BootElement = {
+    id: typeof raw.id === "string" && raw.id ? raw.id.slice(0, 80) : `el-${i}`,
+    kind,
+    x: clamp(numOr(raw.x, 50), 0, 100),
+    y: clamp(numOr(raw.y, 50), 0, 100),
+    w: clamp(numOr(raw.w, kind === "text" ? 70 : 100), 2, 100),
+    h: clamp(numOr(raw.h, kind === "text" ? 10 : 100), 2, 100),
+    rotation: clamp(numOr(raw.rotation, 0), -180, 180),
+    opacity: clamp(numOr(raw.opacity, 1), 0, 1),
+    visible: raw.visible !== false,
+    playback: raw.playback === "always" || raw.playback === "sequence"
+      ? raw.playback : (kind === "text" || kind === "audio" ? "always" : "sequence"),
+    trimStartMs: Math.round(clamp(numOr(raw.trimStartMs, 0), 0, 3600_000)),
+    trimEndMs: raw.trimEndMs === null || raw.trimEndMs === undefined
+      ? null : Math.round(clamp(numOr(raw.trimEndMs, NaN), 0, 3600_000)),
+    soundEnabled: raw.soundEnabled === true, // 默认关：只有显式 true 才可能出声
+    volume: clamp(numOr(raw.volume, 0), 0, 1),
+  };
+  if (raw.x !== undefined && typeof raw.x !== "number") errors.push(`elements[${i}].x:not-number`);
+  if (raw.y !== undefined && typeof raw.y !== "number") errors.push(`elements[${i}].y:not-number`);
+  if (raw.opacity !== undefined && typeof raw.opacity !== "number") errors.push(`elements[${i}].opacity:not-number`);
+  if (!isValidTrim(el.trimStartMs, el.trimEndMs)) errors.push(`elements[${i}].trim:invalid-range`);
+  if (kind === "text") {
+    el.content = typeof raw.content === "string" ? raw.content.slice(0, 200) : "";
+    if (raw.content !== undefined && typeof raw.content !== "string") errors.push(`elements[${i}].content:not-string`);
+    const color = raw.color === undefined ? "#f5f5f7" : normalizeColor(raw.color);
+    if (color === null) { errors.push(`elements[${i}].color:invalid`); el.color = "#f5f5f7"; }
+    else el.color = color;
+    el.fontSize = clamp(numOr(raw.fontSize, 15), 10, 48);
+    el.align = (TEXT_ALIGNS as readonly string[]).includes(raw.align as string)
+      ? raw.align as TextAlign : "center";
+    if (raw.align !== undefined && el.align !== raw.align) errors.push(`elements[${i}].align:invalid`);
+    el.soundEnabled = false; el.volume = 0;
+  } else {
+    const source = raw.source === "local" || raw.source === "network" ? raw.source : null;
+    if (!source || typeof raw.ref !== "string" || !raw.ref) {
+      errors.push(`elements[${i}]:invalid-media`); return null;
+    }
+    if (source === "network" && !isAllowedNetworkRef(raw.ref)) {
+      errors.push(`elements[${i}]:network-ref-not-allowed`); return null;
+    }
+    el.source = source;
+    el.ref = raw.ref.slice(0, 2048);
+    el.fit = (MEDIA_FITS as readonly string[]).includes(raw.fit as string) ? raw.fit as MediaFit : "cover";
+    if (raw.fit !== undefined && el.fit !== raw.fit) errors.push(`elements[${i}].fit:invalid`);
+    el.durationMs = Math.round(clamp(numOr(raw.durationMs, 4000), 500, 60000));
+    if (kind === "image" || kind === "animated") { el.soundEnabled = false; el.volume = 0; }
+  }
+  return el;
+}
+
+/** 校验并归一化。未知字段忽略；数值钳制；类型错误记 errors 且 ok=false（导入时整份拒绝）。
+ *  schemaVersion 1/缺省（旧配置）自动迁移元素；2 以 elements 为权威、兼容字段派生回写。 */
 export function validateConfig(input: unknown): ValidateResult {
   const errors: string[] = [];
   const cfg = defaultConfig();
@@ -85,7 +378,9 @@ export function validateConfig(input: unknown): ValidateResult {
     if (typeof v === "string") set(v.slice(0, max)); else errors.push(`${path}:not-string`);
   };
 
-  if (input.schemaVersion !== undefined && input.schemaVersion !== 1) errors.push("schemaVersion:unsupported");
+  const schemaIn = input.schemaVersion;
+  if (schemaIn !== undefined && schemaIn !== 1 && schemaIn !== 2) errors.push("schemaVersion:unsupported");
+  const isLegacy = schemaIn !== 2;
   bool("enabled", input.enabled, (b) => (cfg.enabled = b));
   bool("safeMode", input.safeMode, (b) => (cfg.safeMode = b));
   if (input.language !== undefined) {
@@ -93,14 +388,13 @@ export function validateConfig(input: unknown): ValidateResult {
     else errors.push("language:invalid");
   }
   bool("faviconSync", input.faviconSync, (b) => (cfg.faviconSync = b));
-  // entryMode 与 showSettingsEntry 同步兼容：
-  // - 只给 entryMode：showSettingsEntry 由它派生（never→false，其余→true）；
-  // - 只给旧字段 showSettingsEntry：entryMode 派生为 always/never；
-  // - 两者都给：entryMode 为准并回写 showSettingsEntry；都不给：auto/true。
+  // 悬浮入口迁移：v1 的 auto 是旧默认值 → 新默认 never（官方子按钮+快捷键为主入口）；
+  // v1 显式 always（常显）保留；只有旧字段 showSettingsEntry 时 true 亦为旧默认值 → never，false → never。
+  // v2 显式 auto/always/never 原样保留（设置里开启悬浮入口写 always，关写 never）。
   let entryModeGiven = false;
   if (input.entryMode !== undefined) {
     if (input.entryMode === "auto" || input.entryMode === "always" || input.entryMode === "never") {
-      cfg.entryMode = input.entryMode;
+      cfg.entryMode = isLegacy && input.entryMode === "auto" ? "never" : input.entryMode;
       entryModeGiven = true;
     } else errors.push("entryMode:invalid");
   }
@@ -110,8 +404,8 @@ export function validateConfig(input: unknown): ValidateResult {
       errors.push("showSettingsEntry:not-boolean");
   } else if (input.showSettingsEntry !== undefined) {
     if (typeof input.showSettingsEntry === "boolean") {
-      cfg.showSettingsEntry = input.showSettingsEntry;
-      cfg.entryMode = input.showSettingsEntry ? "always" : "never";
+      cfg.entryMode = !isLegacy && input.showSettingsEntry ? "always" : "never";
+      cfg.showSettingsEntry = cfg.entryMode !== "never";
     } else errors.push("showSettingsEntry:not-boolean");
   }
 
@@ -124,7 +418,6 @@ export function validateConfig(input: unknown): ValidateResult {
       num("timing.fadeOutMs", input.timing.fadeOutMs, 250, 400, (n) => (cfg.timing.fadeOutMs = Math.round(n)));
     }
   }
-  // 硬上限永远优先：fallback 不得超过 hardLimit
   if (cfg.timing.fallbackMs > cfg.timing.hardLimitMs) cfg.timing.fallbackMs = cfg.timing.hardLimitMs;
   if (cfg.timing.minShowMs > cfg.timing.hardLimitMs) cfg.timing.minShowMs = cfg.timing.hardLimitMs;
 
@@ -147,7 +440,8 @@ export function validateConfig(input: unknown): ValidateResult {
           kind, source, ref: raw.ref.slice(0, 2048),
           durationMs: typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs)
             ? Math.round(clamp(raw.durationMs, 500, 60000)) : 4000,
-          muted: raw.muted !== false, // 默认静音：只有显式 false 才可能出声（仍受音频与门约束）
+          muted: raw.muted !== false,
+          animated: raw.animated === true,
         });
       });
     }
@@ -187,6 +481,17 @@ export function validateConfig(input: unknown): ValidateResult {
       num("text.opacity", input.text.opacity, 0, 1, (n) => (cfg.text.opacity = n));
     }
   }
+  if (input.display !== undefined) {
+    if (!isObj(input.display)) errors.push("display:not-object");
+    else {
+      if (input.display.fit !== undefined) {
+        if ((MEDIA_FITS as readonly string[]).includes(input.display.fit as string))
+          cfg.display.fit = input.display.fit as MediaFit;
+        else errors.push("display.fit:invalid");
+      }
+      bool("display.progressLine", input.display.progressLine, (b) => (cfg.display.progressLine = b));
+    }
+  }
   if (isObj(input.cache)) {
     bool("cache.enabled", input.cache.enabled, (b) => (cfg.cache.enabled = b));
     num("cache.maxBytes", input.cache.maxBytes, 0, 1024 * 1024 * 1024, (n) => (cfg.cache.maxBytes = Math.round(n)));
@@ -200,6 +505,25 @@ export function validateConfig(input: unknown): ValidateResult {
     } else if (input.readiness.domSelectors !== undefined) errors.push("readiness.domSelectors:not-array");
   } else if (input.readiness !== undefined) errors.push("readiness:not-object");
 
+  // 元素：v2 给了 elements 以其为权威；否则由旧字段迁移生成（旧配置自动升级）。
+  if (input.elements !== undefined) {
+    if (!Array.isArray(input.elements)) errors.push("elements:not-array");
+    else {
+      const seen = new Set<string>();
+      cfg.elements = [];
+      input.elements.slice(0, MAX_ELEMENTS).forEach((raw, i) => {
+        const el = validateElement(raw, i, errors);
+        if (!el) return;
+        if (seen.has(el.id)) el.id = `${el.id}-${i}`.slice(0, 80);
+        seen.add(el.id);
+        cfg.elements.push(el);
+      });
+    }
+  } else {
+    cfg.elements = migrateLegacyToElements(cfg);
+  }
+  if (input.elements !== undefined) applyLegacyDiffs(cfg, input);
+  deriveLegacyFromElements(cfg);
   return { ok: errors.length === 0, config: cfg, errors };
 }
 
@@ -236,6 +560,14 @@ export function isAudible(cfg: BootConfig, item?: PlaylistItem | null, safeMode 
   if (safeMode || cfg.safeMode) return false;
   if (!cfg.audio.videoSound || cfg.audio.volume <= 0) return false;
   if (item && item.muted) return false;
+  return true;
+}
+/** 元素音频与门：安全模式/元素关/元素音量0 → 静音；视频另受原声总开关+总音量约束。 */
+export function isElementAudible(cfg: BootConfig, el: BootElement, safeMode = false): boolean {
+  if (safeMode || cfg.safeMode) return false;
+  if (!el.soundEnabled || el.volume <= 0) return false;
+  if (el.kind === "video" && (!cfg.audio.videoSound || cfg.audio.volume <= 0)) return false;
+  if (el.kind !== "video" && el.kind !== "audio") return false;
   return true;
 }
 export function exportConfig(cfg: BootConfig): string {

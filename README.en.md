@@ -9,6 +9,7 @@ A startup transition layer for DSH (DeepSeek Harness). Not a boot ad: strictly t
 ![Canopy entry in official Settings illustration](docs/images/03-settings-entry.svg)
 ![Asset management and preview illustration](docs/images/04-assets-preview.svg)
 ![Desktop icon pack and safe mode illustration](docs/images/05-icon-and-safe.svg)
+![Element editor and live preview canvas illustration](docs/images/06-element-editor.svg)
 
 > All images above are illustrations (labeled in-image); real-device screenshots will replace them.
 
@@ -24,23 +25,35 @@ A startup transition layer for DSH (DeepSeek Harness). Not a boot ad: strictly t
 
 ## Coverage window (honest limits)
 
-The client mounts only once the host page `document.body` exists, so BootScreen covers "client executed → DSH UI ready". The blank period before the host's first paint cannot be covered. If the UI is already ready when the plugin runs, the layer is not shown at all. Minimum display 600ms prevents flicker (user skip is exempt).
+The client mounts only once the host page `document.body` exists, so BootScreen covers "client executed → DSH UI ready". The blank period before the host's first paint cannot be covered. If the UI is already ready when the plugin runs, the layer is not shown at all. Minimum display 600ms prevents flicker (user skip is exempt). Since v0.3.0 a usable local snapshot shows immediately without waiting for the host config; a host disable/safe decision arriving afterwards removes the layer at once. A normal disable is already in the snapshot and never flashes; only the first launch after externally changing the env/config may flash briefly (<250ms) before removal.
 
 ## Install
 
 ```bash
-dsh plugin --profile web add dsh-bootscreen@github:Mougic/dsh-bootscreen#v0.2.1
+dsh plugin --profile web add dsh-bootscreen@github:Mougic/dsh-bootscreen#v0.3.0
 ```
 
-Use the tagged spec for updates too, then fully restart DSH.
+### Updating (no uninstall, never use the bare URL)
+
+When installing/updating by pasting an address in the DSH plugin page, the address **must carry a version tag** — just change the version number each time:
+
+```
+https://github.com/Mougic/dsh-bootscreen.git#v0.3.0
+```
+
+Reinstalling with the bare URL `https://github.com/Mougic/dsh-bootscreen.git` leaves the dependency spec identical to the installed one, so the installer cannot tell which package was installed and fails. The plugin is not broken and you do **not** need to uninstall first — install again with the new version tag. The CLI form works the same way (adjust `--profile` to your actual profile, e.g. `desktop`); fully restart DSH afterwards. Settings → About has a one-click copy of the tagged update URL.
 
 ## Usage
 
 - Shows automatically at startup, fades out when DSH is ready; click or Esc to skip.
-- **Settings entry**: a "天幕 / Canopy" item injected into the navigation of DSH's official Settings dialog (bottom-left); on injection failure it falls back to a draggable floating button (entry mode: auto / always / never). `Alt+Shift+B` always works.
-- **Full settings page** (Apple-style groups, search, zh/en, dark follows system): General / Playback (timing, loop, text layout, video sound, volume, BGM) / Assets (upload image·video·audio, thumbnails, reorder, per-item duration & sound, delete removes host file, network URLs, cache usage & clear, orphan cleanup) / Icon / Data & diagnostics (import/export, reset, sanitized diagnostics copy, log tail) / About. Preview collapses the sheet and restores it afterwards.
-- **Desktop icon**: the Icon group downloads a canopy icon pack (.ico/.icns/PNG set/SVG as zip) for manually changing a Windows shortcut icon; optional one-click + restore scripts (file picker, auto-backup; antivirus may block — risks stated in settings); favicon sync off by default. The plugin never silently modifies your desktop.
-- Config: `~/.dsh/bootscreen.json` (0600); assets: `~/.dsh/bootscreen-assets/` (0700, random names, type sniffing, video ≤100MB / image·audio ≤20MB, Range streaming); network cache: `~/.dsh/bootscreen-cache/` (index stores only URL hashes + hostnames); log: `~/.dsh/bootscreen.log.jsonl` (sanitized, rotated).
+- **Settings entry**: the "天幕 / Canopy" item in DSH's official Settings dialog (bottom-left) plus `Alt+Shift+B` are the main entry; the **floating entry button is hidden by default** and can be enabled in Settings → General (draggable). Migration: the v1 defaults (auto / show entry) become off, an explicit always-show is kept; if injection fails use the shortcut or enable the floating entry.
+- **Live preview canvas**: Settings opens with a real-time preview of the startup window at the top — every change reflects instantly — above a clean category list (Elements / Playback / Assets / General / Icon / Data & Diagnostics / About); tap a category to operate, search works across categories. Preview and boot layer share one renderer (WYSIWYG).
+- **Element editor**: text / image / animated / video / audio composed on one screen; drag to move, corner-drag to resize, top-dot drag to rotate, adjust opacity, delete/duplicate/reorder layers. Text color/size/alignment, 7 position presets plus free dragging, double-click to edit content. Media elements are either sequence (one at a time, legacy playlist semantics) or always-on (composed).
+- **Audio/video trim (conservative)**: set start/end seconds per video/audio element; playback seeks to the start and stops/advances/loops at the end, **source files untouched**; precision is keyframe-limited, not frame-exact. Sound elements default off at volume 0 behind the same audio gate — silent by default stands.
+- **First frame is your content**: the element composition (text/image/audio/video/animated) renders synchronously from the snapshot layout on the very first frame, without waiting for the host config. Config schema is now v2 (elements); old configs migrate automatically, v1 JSON imports still work, exports are v2.
+- **Full settings page** (Apple-style groups, search, zh/en, dark follows system): General / Playback (timing, loop, text layout with 7 positions, text variables `{{date}} {{time}} {{weekday}} {{greeting}}`, media fit fill/contain/blurred backdrop, progress line, video sound, volume, BGM) / Assets (upload image·animated GIF/WebP/APNG·video·audio with drag-and-drop/paste/multi-select and size precheck, lazy thumbnails, reorder, per-item duration & sound, delete removes host file, network URLs, cache usage & clear, orphan cleanup) / Icon / Data & diagnostics (import/export, reset, sanitized diagnostics copy, log tail) / About. Preview collapses the sheet and restores it afterwards; items crossfade (off under reduced-motion).
+- **Desktop icon**: the Icon group lets you upload your own image as the icon (auto center-cropped, multi-size) or use the built-in canopy icon; download a single .ico or the icon pack (.ico/.icns/PNG set/SVG as zip) and follow the in-page 3 steps to change a Windows shortcut icon manually (browsers cannot modify desktop shortcuts directly); optional one-click + restore scripts (file picker, auto-backup; antivirus may block — risks stated in settings); favicon sync off by default. The plugin never silently modifies your desktop.
+- Config: `~/.dsh/bootscreen.json` (0600); assets: `~/.dsh/bootscreen-assets/` (0700, random names, type sniffing, video ≤100MB / animated image ≤50MB / still image·audio ≤20MB, Range streaming; uploads and network downloads stream to disk, never whole-file in memory); network cache: `~/.dsh/bootscreen-cache/` (index stores only URL hashes + hostnames); log: `~/.dsh/bootscreen.log.jsonl` (sanitized, rotated).
 - Corrupt config skips display but keeps the settings entry, so you can reset from the settings page.
 
 ## Safety switches
@@ -60,8 +73,9 @@ Repeated circuit-breaks (≥2 of the last 3 launches; backgrounding does not cou
 
 - **v0.1.0** P0 lifeline.
 - **v0.1.1** (shipped inside v0.2.0) nine real-device prevention fixes.
-- **v0.2.1 (this release; same content as v0.2.0, version aligned to the release tag)** official-Settings entry with fallback, canopy icon, desktop icon pack, full settings, text layout, asset management, network playlist + cache, BGM, diagnostics, zh/en, README images.
-- **v0.3.0 P2**: CLI flags (after verification), host readiness event (after verification), themes, CI/Release.
+- **v0.2.1** (same content as v0.2.0, version aligned to the release tag) official-Settings entry with fallback, canopy icon, desktop icon pack, full settings, text layout, asset management, network playlist + cache, BGM, diagnostics, zh/en, README images.
+- **v0.3.0 (this release)**: element model (schema v2) + live preview canvas (drag/resize/rotate/recolor/double-click text, shared preview/boot renderer, snapshot first frame), category drill-in settings, floating entry off by default (official item + shortcut primary), audio/video start-end trim (seek at playback, source untouched); animated uploads, button toast feedback, no boot-layer icon, custom desktop icon; full optimization pass — snapshot-first display, 64KB-bounded sniffing, upload precheck + streaming to disk, streaming network cache, lazy thumbnails, 7 text positions, cache-touch throttling, media fit, drag/paste upload, text variables, crossfade, progress line.
+- **Later P2**: CLI flags (after verification), host readiness event (after verification), themes, CI/Release.
 
 ## Development
 

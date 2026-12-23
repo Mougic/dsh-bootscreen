@@ -6,7 +6,7 @@ import { BootStateMachine, isTerminal } from "../core/state-machine.ts";
 import { ReadinessMerger, readyDelayMs } from "../core/readiness.ts";
 import { nextIndex, playableItems } from "../core/playlist.ts";
 import { createLogThrottle, makeLog, shouldAutoSafe } from "../core/log.ts";
-import { checkAssetSize, sniffAsset } from "../core/assets.ts";
+import { ANIMATED_IMAGE_LIMIT, checkAssetSize, isAnimatedImage, sniffAsset } from "../core/assets.ts";
 import { normalizeCacheIndex, planCacheEviction, touchCacheEntry, upsertCacheEntry, urlHostOnly } from "../core/cache.ts";
 import { parseRange } from "../core/range.ts";
 import { buildIco, buildIcns, buildWindowsIconRestoreScript, buildWindowsIconScript, parsePngSize } from "../core/icon-pack.ts";
@@ -164,16 +164,18 @@ test("素材嗅探：魔数判定、伪装拒绝、大小上限", () => {
 
 test("配置新字段：默认值与向后兼容（language/entryMode/faviconSync）", () => {
   const d = defaultConfig();
-  assert.equal(d.language, "zh-CN"); assert.equal(d.entryMode, "auto");
-  assert.equal(d.showSettingsEntry, true); assert.equal(d.faviconSync, false);
+  assert.equal(d.language, "zh-CN"); assert.equal(d.entryMode, "never"); // 悬浮入口默认关
+  assert.equal(d.showSettingsEntry, false); assert.equal(d.faviconSync, false);
   assert.equal(d.audio.volume, 0); // 默认静音不变
-  // 旧配置只有 showSettingsEntry：派生 entryMode
+  // 旧配置（v1）迁移：auto/showSettingsEntry=true 均为旧默认值 → 新默认 never；显式 always 保留
   assert.equal(validateConfig({ showSettingsEntry: false }).config.entryMode, "never");
-  assert.equal(validateConfig({ showSettingsEntry: true }).config.entryMode, "always");
-  // 只给 entryMode：回写兼容字段
-  const never = validateConfig({ entryMode: "never" }).config;
+  assert.equal(validateConfig({ showSettingsEntry: true }).config.entryMode, "never");
+  assert.equal(validateConfig({ entryMode: "auto" }).config.entryMode, "never");
+  assert.equal(validateConfig({ entryMode: "always" }).config.entryMode, "always");
+  // v2 显式 auto 原样保留；只给 entryMode 回写兼容字段
+  const never = validateConfig({ schemaVersion: 2, entryMode: "never" }).config;
   assert.equal(never.showSettingsEntry, false);
-  const auto = validateConfig({ entryMode: "auto", showSettingsEntry: false }).config;
+  const auto = validateConfig({ schemaVersion: 2, entryMode: "auto", showSettingsEntry: false }).config;
   assert.equal(auto.entryMode, "auto"); assert.equal(auto.showSettingsEntry, true); // entryMode 为准
   assert.equal(validateConfig({ language: "en", faviconSync: true }).config.language, "en");
   assert.equal(validateConfig({ language: "en", faviconSync: true }).config.faviconSync, true);
@@ -321,5 +323,141 @@ test("Windows 图标脚本：弹窗选快捷方式、备份、改图标、刷新
   const restore = buildWindowsIconRestoreScript();
   for (const marker of ["OpenFileDialog", ".dsh-bootscreen.bak", "Copy-Item", "ie4uinit.exe", "恢复"]) {
     assert.ok(restore.includes(marker), `恢复脚本应含 ${marker}`);
+  }
+});
+
+test("动图嗅探：GIF多帧/NETSCAPE、动画WebP、APNG 判定；单帧不算动图；动图上限50MB", () => {
+  const gifHead = [...Buffer.from("GIF89a")];
+  const gce = [0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00];
+  const gifAnim = new Uint8Array([...gifHead, ...new Array(20).fill(0), ...gce, 0x2c, ...gce, 0x3b]);
+  assert.equal(sniffAsset(gifAnim)?.ext, "gif");
+  assert.equal(sniffAsset(gifAnim)?.animated, true);
+  const gifLoop = new Uint8Array([...gifHead, ...new Array(20).fill(0), ...Buffer.from("NETSCAPE2.0")]);
+  assert.equal(isAnimatedImage(gifLoop, "gif"), true);
+  const gifStill = new Uint8Array([...gifHead, ...new Array(20).fill(0), ...gce, 0x3b]);
+  assert.equal(sniffAsset(gifStill)?.animated, false);
+  const webpAnim = new Uint8Array(64);
+  webpAnim.set([...Buffer.from("RIFF")], 0); webpAnim.set([...Buffer.from("WEBP")], 8);
+  webpAnim.set([...Buffer.from("VP8X")], 12); webpAnim.set([...Buffer.from("ANIM")], 30);
+  assert.equal(sniffAsset(webpAnim)?.animated, true);
+  const webpStill = new Uint8Array(64);
+  webpStill.set([...Buffer.from("RIFF")], 0); webpStill.set([...Buffer.from("WEBP")], 8);
+  assert.equal(sniffAsset(webpStill)?.animated, false);
+  const apng = new Uint8Array(64);
+  apng.set([0x89, 0x50, 0x4e, 0x47], 0); apng.set([...Buffer.from("acTL")], 30);
+  assert.equal(sniffAsset(apng)?.animated, true);
+  const pngStill = new Uint8Array(64); pngStill.set([0x89, 0x50, 0x4e, 0x47], 0);
+  assert.equal(sniffAsset(pngStill)?.animated, false);
+  // 上限：动图 50MB、静态图 20MB 不变
+  assert.equal(checkAssetSize("image", 30 * 1024 * 1024, true), true);
+  assert.equal(checkAssetSize("image", ANIMATED_IMAGE_LIMIT + 1, true), false);
+  assert.equal(checkAssetSize("image", 30 * 1024 * 1024, false), false);
+  // 属性：随机字节永不误判为动图图片（魔数不符即 null）
+  const rand = rng(7);
+  for (let i = 0; i < 200; i++) {
+    const b = new Uint8Array(64).map(() => Math.floor(rand() * 256));
+    const s = sniffAsset(b);
+    if (s?.animated) assert.equal(s.kind, "image");
+  }
+});
+
+test("播放列表 animated 字段校验与往返；旧配置缺省静态", () => {
+  const v = validateConfig({ playlist: [
+    { kind: "image", source: "local", ref: "asset-1", animated: true },
+    { kind: "image", source: "local", ref: "asset-2" },
+  ] });
+  assert.equal(v.ok, true);
+  assert.equal(v.config.playlist[0].animated, true);
+  assert.equal(v.config.playlist[1].animated, false);
+  const back = importConfig(exportConfig(v.config));
+  assert.equal(back.config.playlist[0].animated, true);
+});
+
+test("display 新字段：默认 cover+进度线开、旧配置缺省、非法枚举拒绝、往返保留", () => {
+  const d = defaultConfig();
+  assert.equal(d.display.fit, "cover");
+  assert.equal(d.display.progressLine, true); // B8 默认开
+  assert.equal(d.audio.volume, 0); // 默认静音不变
+  assert.deepEqual(validateConfig({}).config.display, { fit: "cover", progressLine: true });
+  const v = validateConfig({ display: { fit: "blur", progressLine: false } });
+  assert.equal(v.ok, true);
+  assert.deepEqual(v.config.display, { fit: "blur", progressLine: false });
+  assert.equal(validateConfig({ display: { fit: "stretch" } }).ok, false);
+  assert.equal(validateConfig({ display: { progressLine: "yes" } }).ok, false);
+  assert.equal(validateConfig({ display: 42 }).ok, false);
+  const back = importConfig(exportConfig(v.config));
+  assert.deepEqual(back.config.display, { fit: "blur", progressLine: false });
+});
+
+test("文字变量：date/time/weekday/greeting 本地展开，未知变量原样保留", async () => {
+  const { renderTextTemplate, greetingFor } = await import("../core/text-template.ts");
+  const at = new Date(2026, 11, 23, 9, 5); // 2026-12-23 周三
+  assert.equal(renderTextTemplate("{{date}} {{time}} {{weekday}}", at, "zh-CN"), "2026-12-23 09:05 周三");
+  assert.equal(renderTextTemplate("{{ greeting }}，正在启动", at, "zh-CN"), "上午好，正在启动");
+  assert.equal(renderTextTemplate("{{greeting}}", new Date(2026, 0, 1, 8, 0), "en"), "Good morning");
+  assert.equal(renderTextTemplate("{{unknown}}", at, "zh-CN"), "{{unknown}}");
+  assert.equal(renderTextTemplate("无变量", at, "zh-CN"), "无变量");
+  assert.equal(greetingFor(3, "zh-CN"), "夜深了");
+  assert.equal(greetingFor(19, "zh-CN"), "晚上好");
+  // 属性：任意时刻四变量必被展开且无残留占位
+  const rand = rng(11);
+  for (let i = 0; i < 200; i++) {
+    const d = new Date(2026, Math.floor(rand() * 12), 1 + Math.floor(rand() * 28),
+      Math.floor(rand() * 24), Math.floor(rand() * 60));
+    const out = renderTextTemplate("{{date}}|{{time}}|{{weekday}}|{{greeting}}", d, i % 2 ? "en" : "zh-CN");
+    assert.ok(!out.includes("{{"), out);
+    assert.equal(out.split("|").length, 4);
+    assert.ok(out.split("|").every((x) => x.length > 0));
+  }
+});
+
+test("动图嗅探扫描限 64KB：界内标记认、界外不认（A3 取舍）", async () => {
+  const { SNIFF_SCAN_LIMIT } = await import("../core/assets.ts");
+  assert.equal(SNIFF_SCAN_LIMIT, 64 * 1024);
+  const mkGif = (markerAt: number) => {
+    const b = new Uint8Array(markerAt + 64);
+    b.set([...Buffer.from("GIF89a")], 0);
+    b.set([...Buffer.from("NETSCAPE2.0")], markerAt);
+    return b;
+  };
+  assert.equal(isAnimatedImage(mkGif(60 * 1024), "gif"), true);
+  assert.equal(isAnimatedImage(mkGif(70 * 1024), "gif"), false); // 界外按静态图
+  const apng = new Uint8Array(80 * 1024);
+  apng.set([0x89, 0x50, 0x4e, 0x47], 0);
+  apng.set([...Buffer.from("acTL")], 70 * 1024);
+  assert.equal(sniffAsset(apng)?.animated, false);
+  // 属性：标记随机落在界内必认
+  const rand = rng(13);
+  for (let i = 0; i < 50; i++) {
+    const at = 16 + Math.floor(rand() * (SNIFF_SCAN_LIMIT - 64));
+    assert.equal(isAnimatedImage(mkGif(at), "gif"), true, `offset ${at}`);
+  }
+});
+
+test("上传预检：按类型粗判上限，超限/空文件拦截", async () => {
+  const { precheckUpload, uploadLimitForHint } = await import("../core/assets.ts");
+  const MB = 1024 * 1024;
+  assert.equal(uploadLimitForHint("video/mp4"), 100 * MB);
+  assert.equal(uploadLimitForHint("image/gif"), 50 * MB);
+  assert.equal(uploadLimitForHint("image/jpeg"), 20 * MB);
+  assert.equal(uploadLimitForHint("audio/mpeg"), 20 * MB);
+  assert.equal(precheckUpload(30 * MB, "image/gif").ok, true); // 动图可能 50MB
+  assert.equal(precheckUpload(30 * MB, "image/jpeg").ok, false);
+  assert.equal(precheckUpload(101 * MB, "video/mp4").ok, false);
+  assert.equal(precheckUpload(0, "image/png").ok, false);
+  assert.equal(precheckUpload(Number.NaN, "image/png").ok, false);
+});
+
+test("缓存触碰节流：60s 内不落盘、到期必落盘（属性）", async () => {
+  const { shouldPersistTouch, CACHE_TOUCH_THROTTLE_MS } = await import("../core/cache.ts");
+  assert.equal(CACHE_TOUCH_THROTTLE_MS, 60_000);
+  assert.equal(shouldPersistTouch({ lastUsed: 1000 }, 1000 + 59_999), false);
+  assert.equal(shouldPersistTouch({ lastUsed: 1000 }, 1000 + 60_000), true);
+  assert.equal(shouldPersistTouch({ lastUsed: 0 }, 1000), true);
+  const rand = rng(17);
+  for (let i = 0; i < 200; i++) {
+    const last = Math.floor(rand() * 1e12);
+    const now = last + Math.floor(rand() * 180_000);
+    assert.equal(shouldPersistTouch({ lastUsed: last }, now), now - last >= 60_000);
   }
 });

@@ -7,9 +7,9 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { defaultConfig, validateConfig, type BootConfig } from "../core/config.ts";
 import { makeLog, sanitizeDetail, type LogEntry } from "../core/log.ts";
-import { ASSET_ID_RE, checkAssetSize, sniffAsset, type AssetKind } from "../core/assets.ts";
+import { ASSET_ID_RE, ASSET_LIMITS, SNIFF_SCAN_LIMIT, checkAssetSize, sniffAsset, type AssetKind } from "../core/assets.ts";
 import {
-  normalizeCacheIndex, totalCacheBytes, touchCacheEntry, upsertCacheEntry, urlHostOnly,
+  normalizeCacheIndex, shouldPersistTouch, totalCacheBytes, touchCacheEntry, upsertCacheEntry, urlHostOnly,
   type CacheEntry,
 } from "../core/cache.ts";
 
@@ -101,17 +101,63 @@ export async function readLogTail(n = 50): Promise<LogEntry[]> {
 
 // ---- 素材（本地上传：video/image/audio） ----
 
-export interface SavedAsset { id: string; kind: AssetKind; ext: string; mime: string; bytes: number }
-export async function saveAsset(bytes: Buffer): Promise<SavedAsset | { error: string }> {
-  const sniff = sniffAsset(bytes);
-  if (!sniff) return { error: "UNSUPPORTED_TYPE" };
-  if (!checkAssetSize(sniff.kind, bytes.length)) return { error: "TOO_LARGE" };
+export interface SavedAsset { id: string; kind: AssetKind; ext: string; mime: string; bytes: number; animated?: boolean }
+
+/**
+ * 流式落盘（A4）：边收边写临时文件，只留头部 SNIFF_SCAN_LIMIT 字节做嗅探，
+ * 100MB 视频不再整文件进内存。超硬上限/类型不支持/超类型上限都删临时文件。
+ * 嗅探在收完后做（头部已足够判定），失败不留残文件。
+ */
+export async function saveAssetStream(
+  source: AsyncIterable<Uint8Array>,
+  options: { maxBytes?: number } = {},
+): Promise<SavedAsset | { error: string }> {
+  const maxBytes = options.maxBytes ?? ASSET_LIMITS.video;
   const id = "asset-" + randomBytes(8).toString("hex");
+  let tmpPath: string | null = null;
   try {
     await fs.mkdir(assetsDir(), { recursive: true, mode: 0o700 });
-    await fs.writeFile(path.join(assetsDir(), `${id}.${sniff.ext}`), bytes, { mode: 0o600 });
-    return { id, kind: sniff.kind, ext: sniff.ext, mime: sniff.mime, bytes: bytes.length };
-  } catch { return { error: "WRITE_FAILED" }; }
+    tmpPath = path.join(assetsDir(), `.upload-${randomBytes(8).toString("hex")}.tmp`);
+    const handle = await fs.open(tmpPath, "w", 0o600);
+    const headChunks: Buffer[] = [];
+    let headBytes = 0;
+    let total = 0;
+    let tooLarge = false;
+    try {
+      for await (const chunk of source) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > maxBytes) {
+          // 超限后有界排空剩余 body，让 400 响应能正常到达（直接断流客户端只见连接重置）；
+          // 排空上限 2×maxBytes，防无限流拖住路由
+          tooLarge = true;
+          if (total > maxBytes * 2) break;
+          continue;
+        }
+        if (headBytes < SNIFF_SCAN_LIMIT) {
+          const take = buf.subarray(0, SNIFF_SCAN_LIMIT - headBytes);
+          headChunks.push(Buffer.from(take));
+          headBytes += take.length;
+        }
+        await handle.write(buf);
+      }
+    } finally { await handle.close(); }
+    if (tooLarge) return { error: "TOO_LARGE" };
+    const sniff = sniffAsset(Buffer.concat(headChunks, headBytes));
+    if (!sniff) return { error: "UNSUPPORTED_TYPE" };
+    if (!checkAssetSize(sniff.kind, total, !!sniff.animated)) return { error: "TOO_LARGE" };
+    await fs.rename(tmpPath, path.join(assetsDir(), `${id}.${sniff.ext}`));
+    tmpPath = null;
+    return { id, kind: sniff.kind, ext: sniff.ext, mime: sniff.mime, bytes: total, animated: !!sniff.animated };
+  } catch {
+    return { error: "WRITE_FAILED" };
+  } finally {
+    if (tmpPath) { try { await fs.unlink(tmpPath); } catch { /* 已清理忽略 */ } }
+  }
+}
+
+export async function saveAsset(bytes: Buffer): Promise<SavedAsset | { error: string }> {
+  return saveAssetStream((async function* () { yield bytes; })());
 }
 
 const EXT_INFO: Record<string, { mime: string; kind: AssetKind }> = {
@@ -301,7 +347,11 @@ export async function getCachedNetworkAsset(url: string): Promise<CachedHandle |
       const st = await fs.stat(filePath);
       if (!st.isFile() || st.size === 0) throw new Error("missing");
       const now = Date.now();
-      try { await writeCacheIndex(touchCacheEntry(entries, urlHash, now)); } catch { /* 触碰失败不挡播放 */ }
+      // A8 触碰节流：60s 内重复命中不写 index，LRU 排序最多滞后一个窗口
+      const persist = shouldPersistTouch(entry, now);
+      if (persist) {
+        try { await writeCacheIndex(touchCacheEntry(entries, urlHash, now)); } catch { /* 触碰失败不挡播放 */ }
+      }
       const info: AssetInfo = {
         id: urlHash, kind: entry.mime.startsWith("video/") ? "video" : "image",
         ext: entry.ext, mime: entry.mime, bytes: st.size,
@@ -309,7 +359,7 @@ export async function getCachedNetworkAsset(url: string): Promise<CachedHandle |
       const handle = fileHandle(filePath, info);
       return {
         urlHash, host: entry.host, ext: entry.ext, mime: entry.mime,
-        bytes: st.size, size: st.size, lastUsed: now, readRange: handle.readRange,
+        bytes: st.size, size: st.size, lastUsed: persist ? now : entry.lastUsed, readRange: handle.readRange,
       };
     } catch {
       // 索引有、文件没了：清掉失效条目
@@ -360,6 +410,106 @@ export async function putCachedNetworkAsset(
       return entry;
     } catch { return null; }
   });
+}
+
+export interface NetworkStreamOk {
+  ok: true;
+  cached: boolean; // true=已入缓存索引；false=临时文件直出，dispose 后删除
+  kind: AssetKind;
+  ext: string;
+  mime: string;
+  bytes: number;
+  size: number;
+  animated: boolean;
+  readRange(start: number, end: number): Promise<Buffer>;
+  dispose(): Promise<void>;
+}
+export type NetworkStreamResult = NetworkStreamOk | { ok: false; error: string };
+
+/**
+ * 网络素材流式写缓存（A5）：边下载边写临时文件，只留头部嗅探，不整文件进内存。
+ * - 超 hardMaxBytes / 类型不支持（非 video/image）：删临时文件报错。
+ * - 缓存开且单条不超上限：改名入缓存 + LRU 索引（与 putCachedNetworkAsset 同规矩）。
+ * - 缓存关/单条超缓存上限：保留临时文件供本次 Range 直出，dispose() 删除——
+ *   磁盘上只短暂停留，不入索引、不算缓存。安全模式禁写（含临时文件）。
+ */
+export async function putCachedNetworkAssetStream(
+  url: string,
+  source: AsyncIterable<Uint8Array>,
+  options: { maxBytes: number; hardMaxBytes: number; safeMode?: boolean },
+): Promise<NetworkStreamResult> {
+  if (options.safeMode) return { ok: false, error: "SAFE_MODE" };
+  let tmpPath: string | null = null;
+  let keepTmp = false;
+  try {
+    await fs.mkdir(cacheDir(), { recursive: true, mode: 0o700 });
+    tmpPath = path.join(cacheDir(), `.dl-${randomBytes(8).toString("hex")}.tmp`);
+    const handle = await fs.open(tmpPath, "w", 0o600);
+    const headChunks: Buffer[] = [];
+    let headBytes = 0;
+    let total = 0;
+    try {
+      for await (const chunk of source) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > options.hardMaxBytes) return { ok: false, error: "NETWORK_TOO_LARGE" };
+        if (headBytes < SNIFF_SCAN_LIMIT) {
+          const take = buf.subarray(0, SNIFF_SCAN_LIMIT - headBytes);
+          headChunks.push(Buffer.from(take));
+          headBytes += take.length;
+        }
+        await handle.write(buf);
+      }
+    } finally { await handle.close(); }
+    const sniff = sniffAsset(Buffer.concat(headChunks, headBytes));
+    if (!sniff || (sniff.kind !== "video" && sniff.kind !== "image")) {
+      return { ok: false, error: "NETWORK_UNSUPPORTED_TYPE" };
+    }
+    const urlHash = cacheUrlHash(url);
+    let cached = false;
+    let filePath = tmpPath;
+    if (Number.isFinite(options.maxBytes) && options.maxBytes > 0 && total <= options.maxBytes) {
+      const entry: CacheEntry = {
+        urlHash, host: urlHostOnly(url), bytes: total, lastUsed: Date.now(),
+        ext: sniff.ext, mime: sniff.mime,
+      };
+      cached = await withCacheLock(async () => {
+        try {
+          const entries = await readCacheIndex();
+          const result = upsertCacheEntry(entries, entry, options.maxBytes);
+          if (!result.cached) return false;
+          const finalPath = path.join(cacheDir(), `${urlHash}.${sniff.ext}`);
+          await fs.rename(tmpPath as string, finalPath);
+          filePath = finalPath;
+          // 已改名入缓存后索引/淘汰清理失败只降级（下次命中未中重下），不回滚文件
+          try {
+            for (const old of entries) {
+              if (old.urlHash === urlHash && old.ext !== sniff.ext) await deleteCacheFile(old);
+            }
+            for (const evicted of result.evict) await deleteCacheFile(evicted);
+            await writeCacheIndex(result.keep);
+          } catch { /* ignore */ }
+          return true;
+        } catch { return false; }
+      });
+    }
+    keepTmp = !cached;
+    const info: AssetInfo = { id: urlHash, kind: sniff.kind, ext: sniff.ext, mime: sniff.mime, bytes: total };
+    const fh = fileHandle(filePath, info);
+    const disposePath = cached ? null : tmpPath;
+    return {
+      ok: true, cached, kind: sniff.kind, ext: sniff.ext, mime: sniff.mime,
+      bytes: total, size: total, animated: !!sniff.animated, readRange: fh.readRange,
+      dispose: async () => {
+        if (disposePath) { try { await fs.unlink(disposePath); } catch { /* 已删忽略 */ } }
+      },
+    };
+  } catch (e: any) {
+    // 下载源抛错（网络/超时/重定向）原样带出错误码，路由统一转 502
+    return { ok: false, error: String(e?.message ?? "NETWORK_FETCH_FAILED").slice(0, 64) };
+  } finally {
+    if (tmpPath && !keepTmp) { try { await fs.unlink(tmpPath); } catch { /* 已改名/已删忽略 */ } }
+  }
 }
 
 /** 清空网络缓存（删文件+索引）。恢复类操作，安全模式下亦可执行。 */

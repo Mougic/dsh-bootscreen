@@ -2,11 +2,6 @@
 // 强信号（host-event / dom-ready）任一到达即就绪；
 // 中信号（route-probe / heartbeat）需连续确认，且（DOM 已有宿主内容 或 已展示满最短时长）。
 export type ReadinessSignalKind = "host-event" | "dom-ready" | "route-probe" | "heartbeat";
-export interface ReadinessSignal {
-  kind: ReadinessSignalKind;
-  check(): Promise<boolean>;
-  subscribe(onReady: () => void): () => void;
-}
 export interface ReadinessPolicy {
   mediumConfirmCount: number;
   minShowMs: number;

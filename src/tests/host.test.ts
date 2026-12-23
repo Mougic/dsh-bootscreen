@@ -269,7 +269,7 @@ test("diagnostics 路由：config/safety/素材数/缓存占用/日志尾部/路
   assert.equal(res.statusCode, 200);
   const d = res.json;
   assert.equal(d.config.language, "zh-CN");
-  assert.equal(d.config.entryMode, "auto");
+  assert.equal(d.config.entryMode, "never"); // 悬浮入口默认关
   assert.deepEqual(d.config.playlist, { total: 1, local: 0, network: 1 });
   assert.ok(d.safety.mode);
   assert.ok(typeof d.assets.count === "number" && d.assets.byKind);
@@ -290,4 +290,104 @@ test("路由重试总时长上限：到限停并暴露状态", async () => {
   assert.equal(state.stopped, true);
   assert.equal(state.retrying, false);
   assert.ok(state.attempts >= 1);
+});
+
+test("动图上传：GIF 多帧 saveAsset 标记 animated 且可回读 image/gif", async () => {
+  await saveConfig(defaultConfig());
+  const gce = Buffer.from([0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00]);
+  const gif = Buffer.concat([Buffer.from("GIF89a"), Buffer.alloc(20), gce, Buffer.from([0x2c]), gce, Buffer.from([0x3b])]);
+  const saved: any = await saveAsset(gif);
+  assert.ok(saved.id); assert.equal(saved.kind, "image"); assert.equal(saved.ext, "gif");
+  assert.equal(saved.animated, true);
+  const back = await readAsset(saved.id);
+  assert.equal(back?.mime, "image/gif");
+});
+
+test("流式上传落盘：分块写入、超限/不支持删临时文件不留残", async () => {
+  await saveConfig(defaultConfig());
+  const { readdirSync } = await import("node:fs");
+  const assetsDir = path.join(process.env.DSH_BOOTSCREEN_HOME as string, "bootscreen-assets");
+  const chunks = async function* (buf: Buffer, n: number) {
+    for (let i = 0; i < buf.length; i += n) yield buf.subarray(i, i + n);
+  };
+  const saved: any = await store.saveAssetStream(chunks(PNG, 1)); // 1 字节一块
+  assert.ok(saved.id); assert.equal(saved.bytes, PNG.length);
+  const back = await readAsset(saved.id);
+  assert.deepEqual([...(await back!.readRange(0, PNG.length - 1))], [...PNG]);
+  // 超硬上限（小 maxBytes 模拟）：TOO_LARGE 且无 .tmp 残留
+  const big: any = await store.saveAssetStream(chunks(Buffer.alloc(1000, 1), 100), { maxBytes: 100 });
+  assert.equal(big.error, "TOO_LARGE");
+  const bad: any = await store.saveAssetStream(chunks(Buffer.from("<html>nope</html>"), 4));
+  assert.equal(bad.error, "UNSUPPORTED_TYPE");
+  const leftovers = readdirSync(assetsDir).filter((f) => f.endsWith(".tmp"));
+  assert.deepEqual(leftovers, [], "临时文件必须清理");
+});
+
+test("网络流式写缓存：入缓存/临时直出/超限/安全模式，Range 从文件读", async () => {
+  await store.clearNetworkCache();
+  const { readdirSync } = await import("node:fs");
+  const chunks = async function* (buf: Buffer, n: number) {
+    for (let i = 0; i < buf.length; i += n) yield buf.subarray(i, i + n);
+  };
+  const url = "https://cdn.example.com/stream.png";
+  const r1: any = await store.putCachedNetworkAssetStream(url, chunks(PNG, 3),
+    { maxBytes: 1024, hardMaxBytes: 1024 * 1024 });
+  assert.equal(r1.ok, true); assert.equal(r1.cached, true); assert.equal(r1.bytes, PNG.length);
+  assert.deepEqual([...(await r1.readRange(0, 3))], [0x89, 0x50, 0x4e, 0x47]);
+  await r1.dispose(); // 已入缓存 dispose 不删文件
+  assert.ok(await store.getCachedNetworkAsset(url));
+  // 缓存关（maxBytes=0）：临时文件直出，dispose 后删除、不入索引
+  const r2: any = await store.putCachedNetworkAssetStream("https://cdn.example.com/tmp.png", chunks(PNG, 5),
+    { maxBytes: 0, hardMaxBytes: 1024 * 1024 });
+  assert.equal(r2.ok, true); assert.equal(r2.cached, false);
+  assert.equal((await r2.readRange(0, 3)).length, 4);
+  await r2.dispose();
+  assert.equal(await store.getCachedNetworkAsset("https://cdn.example.com/tmp.png"), null);
+  const dlLeftovers = readdirSync(store.cacheDir()).filter((f) => f.startsWith(".dl-"));
+  assert.deepEqual(dlLeftovers, [], "下载临时文件必须清理");
+  // 超硬上限与安全模式
+  const r3: any = await store.putCachedNetworkAssetStream("https://cdn.example.com/big.png",
+    chunks(Buffer.alloc(500, 1), 50), { maxBytes: 1024, hardMaxBytes: 100 });
+  assert.equal(r3.ok, false); assert.equal(r3.error, "NETWORK_TOO_LARGE");
+  const r4: any = await store.putCachedNetworkAssetStream(url, chunks(PNG, 5),
+    { maxBytes: 1024, hardMaxBytes: 1024, safeMode: true });
+  assert.equal(r4.ok, false); assert.equal(r4.error, "SAFE_MODE");
+  await store.clearNetworkCache();
+});
+
+test("缓存触碰节流落盘：60s 内命中不改 index，过期后刷新", async () => {
+  await store.clearNetworkCache();
+  const { readFileSync, writeFileSync } = await import("node:fs");
+  const url = "https://cdn.example.com/touch.mp4";
+  const put = await store.putCachedNetworkAsset(url, Buffer.alloc(40, 1),
+    { ext: "mp4", mime: "video/mp4" }, { maxBytes: 1024 });
+  assert.ok(put);
+  const hit1 = await store.getCachedNetworkAsset(url);
+  assert.equal(hit1?.lastUsed, put?.lastUsed, "窗口内触碰不落盘、lastUsed 不变");
+  // 手改 index 把 lastUsed 拨旧 2 分钟，下次命中应刷新落盘
+  const indexPath = path.join(store.cacheDir(), "index.json");
+  const entries = JSON.parse(readFileSync(indexPath, "utf8"));
+  entries[0].lastUsed = Date.now() - 120_000;
+  writeFileSync(indexPath, JSON.stringify(entries));
+  const hit2 = await store.getCachedNetworkAsset(url);
+  assert.ok((hit2?.lastUsed ?? 0) > Date.now() - 60_000, "过期触碰应刷新");
+  const after = JSON.parse(readFileSync(indexPath, "utf8"));
+  assert.equal(after[0].lastUsed, hit2?.lastUsed);
+  await store.clearNetworkCache();
+});
+
+test("cache 路由 miss 带 Range：流式入缓存后 206 分段直出", async () => {
+  await saveConfig(defaultConfig());
+  await store.clearNetworkCache();
+  const handlers = createHandlers({
+    fetchImpl: (async () => new Response(PNG, { status: 200 })) as any,
+  });
+  const target = encodeURIComponent("https://cdn.example.com/range.png");
+  const res = mockRes();
+  await handlers.cache(mockReq({ url: `${PATHS.cache}?url=${target}`, headers: { range: "bytes=0-3" } }), res);
+  assert.equal(res.statusCode, 206);
+  assert.equal(res.headers["x-bootscreen-cache"], "miss");
+  assert.equal(res.headers["content-range"], `bytes 0-3/${PNG.length}`);
+  assert.deepEqual([...res.body], [0x89, 0x50, 0x4e, 0x47]);
+  await store.clearNetworkCache();
 });

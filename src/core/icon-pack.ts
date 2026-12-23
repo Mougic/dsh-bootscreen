@@ -1,8 +1,5 @@
 // icon-pack.ts — 桌面图标包纯逻辑：PNG 组装 ICO / ICNS + Windows 一键/恢复脚本生成。
 // 只组装字节与生成脚本文本，不写文件、不执行脚本（下载与运行都由用户显式操作）。
-export const ICO_SIZES = [16, 32, 48, 64, 128, 256] as const;
-export const ICNS_SIZES = [16, 32, 64, 128, 256, 512, 1024] as const;
-
 export interface PngImage { bytes: Uint8Array; width: number; height: number }
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -171,6 +168,3 @@ export function buildWindowsIconRestoreScript(): string {
   ].join("\r\n");
 }
 
-/** 别名（client 设置页按此名引用）。 */
-export const windowsIconScript = buildWindowsIconScript;
-export const windowsRestoreScript = buildWindowsIconRestoreScript;

@@ -3,6 +3,8 @@
 // 候选发现：可见「设置/Settings」按钮左下区域三重限定（可见 + 按钮语义 + 左下象限）；
 // 弹窗打开后找导航容器（role=menu/tablist/listbox 或同级按钮组）克隆同级骨架插入图标+文字，
 // data-dsh-bootscreen="settings-item" 防重复；MutationObserver 节流补注入，上限 20 次/分钟；卸载移除。
+// A9：候选规则仍是无真机 DOM 证据的保守猜测——在拿到用户真机探测结果（设置页「复制入口探测
+// 结果」）前不收紧/不放宽选择器，避免凭臆测把能注入的改坏或把歧义注入放进来。待真机校准。
 import { canopyIconSvg } from "./icon.ts";
 
 export type HostSettingsStatus = "injected" | "not-found";

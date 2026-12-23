@@ -4,14 +4,15 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { defaultConfig, importConfig, isAllowedNetworkRef, validateConfig } from "../core/config.ts";
 import { parseSafety } from "../core/safety.ts";
-import { ASSET_LIMITS, sniffAsset } from "../core/assets.ts";
+import { ASSET_LIMITS } from "../core/assets.ts";
+import { VERSION } from "../core/version.ts";
 import { formatContentRange, formatUnsatisfiableRange, parseRange } from "../core/range.ts";
 import { urlHostOnly } from "../core/cache.ts";
 import { guardRequest, readBody, sendBodyError, sendJson } from "./http-guard.ts";
 import {
   appendLog, cleanupOrphans, clearNetworkCache, deleteAsset, getCachedNetworkAsset,
-  listAssets, loadConfig, networkCacheUsage, openAsset, putCachedNetworkAsset,
-  readLogTail, saveAsset, saveConfig,
+  listAssets, loadConfig, networkCacheUsage, openAsset, putCachedNetworkAssetStream,
+  readLogTail, saveAssetStream, saveConfig,
 } from "./store.ts";
 
 export const PATHS = {
@@ -99,15 +100,18 @@ export const NETWORK_FETCH_TIMEOUT_MS = 3000;
 export const NETWORK_FETCH_MAX_BYTES = 100 * 1024 * 1024;
 
 /**
- * 拉取网络直链：https+非内网逐跳校验（含重定向）、3s 总超时、100MB 上限、嗅探类型。
+ * 拉取网络直链（流式）：https+非内网逐跳校验（含重定向）、总超时、硬上限，
+ * 逐块 yield 给 store 边下边写缓存文件（A5），不整文件进内存。
  * 任何失败抛错由路由转 502，绝不阻塞启动层（client 超时跳过）。
+ * 注：首请求带 Range 时仍先完整下载入缓存再按 Range 直出（与旧行为一致），
+ * 不做上游 Range 透传——缓存命中后后续 Range 才是真分段。
  */
-export async function fetchNetworkAsset(
+export async function* networkAssetChunks(
   url: string,
   fetchImpl: typeof fetch = fetch,
   timeoutMs = NETWORK_FETCH_TIMEOUT_MS,
   maxBytes = NETWORK_FETCH_MAX_BYTES,
-): Promise<{ bytes: Buffer; ext: string; mime: string; kind: string }> {
+): AsyncGenerator<Buffer> {
   let current = url;
   const deadline = Date.now() + timeoutMs;
   for (let hop = 0; hop <= 3; hop++) {
@@ -116,44 +120,39 @@ export async function fetchNetworkAsset(
     if (remaining <= 0) throw new Error("NETWORK_TIMEOUT");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), remaining);
-    let response: Response;
     try {
-      response = await fetchImpl(current, { redirect: "manual", signal: controller.signal });
-    } finally { clearTimeout(timer); }
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location");
-      if (!location || hop === 3) throw new Error("NETWORK_REDIRECT_FAILED");
-      current = new URL(location, current).toString();
-      continue; // 下一跳重新校验 https/非内网，防重定向 SSRF
-    }
-    if (!response.ok) throw new Error(`NETWORK_HTTP_${response.status}`);
-    const declared = Number(response.headers.get("content-length") ?? 0);
-    if (Number.isFinite(declared) && declared > maxBytes) throw new Error("NETWORK_TOO_LARGE");
-    const chunks: Buffer[] = [];
-    let size = 0;
-    const bodyTimer = setTimeout(() => controller.abort(), Math.max(1, deadline - Date.now()));
-    try {
+      const response = await fetchImpl(current, { redirect: "manual", signal: controller.signal });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (!location || hop === 3) throw new Error("NETWORK_REDIRECT_FAILED");
+        current = new URL(location, current).toString();
+        continue; // 下一跳重新校验 https/非内网，防重定向 SSRF
+      }
+      if (!response.ok) throw new Error(`NETWORK_HTTP_${response.status}`);
+      const declared = Number(response.headers.get("content-length") ?? 0);
+      if (Number.isFinite(declared) && declared > maxBytes) throw new Error("NETWORK_TOO_LARGE");
+      let size = 0;
       if (response.body) {
         const reader = (response.body as any).getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const chunk = Buffer.from(value);
-          size += chunk.length;
-          if (size > maxBytes) { try { await reader.cancel(); } catch { /* ignore */ } throw new Error("NETWORK_TOO_LARGE"); }
-          chunks.push(chunk);
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = Buffer.from(value);
+            size += chunk.length;
+            if (size > maxBytes) throw new Error("NETWORK_TOO_LARGE");
+            yield chunk;
+          }
+        } finally {
+          try { await reader.cancel(); } catch { /* 已读完/已中止忽略 */ }
         }
       } else {
         const buf = Buffer.from(await response.arrayBuffer());
         if (buf.length > maxBytes) throw new Error("NETWORK_TOO_LARGE");
-        chunks.push(buf);
-        size = buf.length;
+        yield buf;
       }
-    } finally { clearTimeout(bodyTimer); }
-    const bytes = Buffer.concat(chunks, size);
-    const sniff = sniffAsset(bytes);
-    if (!sniff || (sniff.kind !== "video" && sniff.kind !== "image")) throw new Error("NETWORK_UNSUPPORTED_TYPE");
-    return { bytes, ext: sniff.ext, mime: sniff.mime, kind: sniff.kind };
+      return;
+    } finally { clearTimeout(timer); }
   }
   throw new Error("NETWORK_REDIRECT_FAILED");
 }
@@ -234,7 +233,10 @@ export function createHandlers(options: HandlerOptions = {}) {
           let keepIds: string[];
           if (payload.keepIds === undefined) {
             // 未指定保留集：按当前配置引用推导（本地播放条目 + 背景音乐）
-            keepIds = loaded.config.playlist.filter((i) => i.source === "local").map((i) => i.ref);
+            keepIds = [...new Set([
+              ...loaded.config.playlist.filter((i) => i.source === "local").map((i) => i.ref),
+              ...loaded.config.elements.filter((e) => e.source === "local" && e.ref).map((e) => e.ref as string),
+            ])];
             if (loaded.config.audio.bgm.ref) keepIds.push(loaded.config.audio.bgm.ref);
           } else if (Array.isArray(payload.keepIds) && payload.keepIds.every((k: unknown) => typeof k === "string")) {
             keepIds = payload.keepIds.slice(0, 500);
@@ -248,8 +250,8 @@ export function createHandlers(options: HandlerOptions = {}) {
       const loaded = await loadConfig();
       const safety = await safetyFor(loaded.config.enabled, loaded.config.safeMode);
       if (safety.mode === "safe") return sendJson(res, 403, { code: "SAFE_MODE" }); // 安全模式禁素材写入
-      const bytes = await readBody(req, ASSET_LIMITS.video);
-      const saved = await saveAsset(bytes);
+      // A4 流式落盘：req 逐块写临时文件，不整文件进内存（guard 已按 content-length 预检）
+      const saved = await saveAssetStream(req as AsyncIterable<Buffer>);
       if ("error" in saved) return sendJson(res, 400, { code: saved.error });
       void appendLog("asset-saved", { kind: saved.kind, count: saved.bytes });
       return sendJson(res, 200, { asset: saved });
@@ -290,10 +292,12 @@ export function createHandlers(options: HandlerOptions = {}) {
       // 脱敏：不含文字内容、素材引用、URL 全文与本地路径
       return sendJson(res, 200, {
         ok: true,
+        version: VERSION,
         config: {
           enabled: cfg.enabled, safeMode: cfg.safeMode, language: cfg.language,
           entryMode: cfg.entryMode, showSettingsEntry: cfg.showSettingsEntry,
           faviconSync: cfg.faviconSync, invalid: loaded.invalid, exists: loaded.exists,
+          elements: { total: cfg.elements.length },
           playlist: {
             total: cfg.playlist.length,
             local: cfg.playlist.filter((i) => i.source === "local").length,
@@ -346,24 +350,23 @@ export function createHandlers(options: HandlerOptions = {}) {
         const hit = await getCachedNetworkAsset(target);
         if (hit) return await serveWithRange(req, res, hit, { "X-Bootscreen-Cache": "hit" });
       }
-      let fetched;
-      try {
-        fetched = await fetchNetworkAsset(target, fetchImpl);
-      } catch (e: any) {
-        void appendLog("cache-fetch-failed", { host: urlHostOnly(target), code: String(e?.message ?? "failed").slice(0, 48) });
+      // A5 流式：边下载边写缓存文件（缓存关/超上限则临时文件直出后删），Range 从文件分段读
+      const fetched = await putCachedNetworkAssetStream(
+        target,
+        networkAssetChunks(target, fetchImpl),
+        { maxBytes: cacheEnabled ? cfg.cache.maxBytes : 0, hardMaxBytes: NETWORK_FETCH_MAX_BYTES, safeMode: false },
+      );
+      if (!fetched.ok) {
+        void appendLog("cache-fetch-failed", { host: urlHostOnly(target), code: fetched.error.slice(0, 48) });
         return sendJson(res, 502, { code: "NETWORK_FETCH_FAILED" });
       }
-      if (cacheEnabled) {
-        await putCachedNetworkAsset(target, fetched.bytes, { ext: fetched.ext, mime: fetched.mime },
-          { maxBytes: cfg.cache.maxBytes, safeMode: false });
+      void appendLog("cache-fetch", { host: urlHostOnly(target), kind: fetched.kind, bytes: fetched.bytes });
+      try {
+        return await serveWithRange(req, res, fetched,
+          { "X-Bootscreen-Cache": fetched.cached ? "miss" : cacheEnabled ? "miss-uncached" : "disabled" });
+      } finally {
+        await fetched.dispose(); // 未入缓存的临时文件直出后删除；已入缓存为 no-op
       }
-      void appendLog("cache-fetch", { host: urlHostOnly(target), kind: fetched.kind, bytes: fetched.bytes.length });
-      const bytes = fetched.bytes;
-      return await serveWithRange(req, res, {
-        mime: fetched.mime,
-        size: bytes.length,
-        readRange: async (start, end) => bytes.subarray(Math.max(0, start), Math.min(bytes.length, end + 1)),
-      }, { "X-Bootscreen-Cache": cacheEnabled ? "miss" : "disabled" });
     } catch (e: any) { return sendBodyError(res, e); }
   };
 

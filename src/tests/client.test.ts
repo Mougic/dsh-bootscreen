@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import { isBottomLeft, pickUnambiguous, quadrantOf, reinjectCapped, scoreSettingsCandidate } from "../client/host-settings.ts";
 import { candidateTier, inLowerHalf, rectVisible } from "../client/readiness-dom.ts";
 import { buildStoreZip, crc32, formatBytes, sanitizeDiagnostics } from "../client/settings.ts";
-import { bgmAudible, itemUrl, textPositionCss } from "../client/overlay.ts";
+import { bgmAudible, itemUrl, mediaObjectFit, textPositionCss } from "../client/overlay.ts";
+import { hostCorrection, snapshotShowDecision } from "../client/index.ts";
+import { TEXT_POSITIONS } from "../core/config.ts";
 import { canopyIconSvg } from "../client/icon.ts";
 import { defaultConfig } from "../core/config.ts";
 
@@ -71,4 +73,49 @@ test("overlay 纯函数：地址分流、BGM 与门默认静音、文字位置",
 test("天幕图标两版导出", () => {
   assert.match(canopyIconSvg(24, "mono"), /currentColor/);
   assert.match(canopyIconSvg(64, "color"), /#0a84ff/);
+});
+
+test("文字位置 7 种与 config 一致；填充方式映射", () => {
+  assert.equal(TEXT_POSITIONS.length, 7);
+  const css = TEXT_POSITIONS.map((pos) => textPositionCss(pos));
+  assert.equal(new Set(css).size, 7, "7 种位置 CSS 互不相同");
+  assert.match(textPositionCss("top-left"), /left:24px;top:/);
+  assert.match(textPositionCss("top-right"), /right:24px;top:/);
+  assert.match(textPositionCss("bottom-right"), /right:24px;bottom:/);
+  assert.equal(mediaObjectFit("cover"), "cover");
+  assert.equal(mediaObjectFit("contain"), "contain");
+  assert.equal(mediaObjectFit("blur"), "contain");
+  assert.equal(mediaObjectFit("bogus"), "cover");
+});
+
+test("A1 快照先展示决策与 host 修正矩阵", () => {
+  const snap = (over: any = {}) => ({
+    config: { ...defaultConfig(), ...(over.config ?? {}) },
+    safetyMode: over.safetyMode ?? "enabled",
+    invalid: over.invalid ?? false,
+  });
+  // 快照可用立即展示；安全快照带 safeMode
+  assert.deepEqual(snapshotShowDecision(snap(), false, false), { show: true, safeMode: false, reason: "snapshot" });
+  assert.equal(snapshotShowDecision(snap({ safetyMode: "safe" }), false, false).safeMode, true);
+  assert.equal(snapshotShowDecision(snap(), false, true).safeMode, true); // 自动安全
+  // 损坏/无快照/禁用/失效不抢跑
+  assert.equal(snapshotShowDecision(null, true, false).show, false);
+  assert.equal(snapshotShowDecision(null, false, false).show, false);
+  assert.equal(snapshotShowDecision(snap({ safetyMode: "disabled" }), false, false).show, false);
+  assert.equal(snapshotShowDecision(snap({ config: { enabled: false } }), false, false).show, false);
+  assert.equal(snapshotShowDecision(snap({ invalid: true }), false, false).show, false);
+  // host 修正：禁用撤层、安全升级撤层、未展示补展示、其余保持
+  assert.equal(hostCorrection({ safeMode: false }, snap({ safetyMode: "disabled" })), "terminate-disabled");
+  assert.equal(hostCorrection({ safeMode: false }, snap({ invalid: true })), "terminate-disabled");
+  assert.equal(hostCorrection({ safeMode: false }, snap({ safetyMode: "safe" })), "terminate-safe-escalation");
+  assert.equal(hostCorrection({ safeMode: true }, snap({ safetyMode: "safe" })), "keep");
+  assert.equal(hostCorrection({ safeMode: false }, snap()), "keep");
+  assert.equal(hostCorrection(null, snap()), "show-now");
+  assert.equal(hostCorrection(null, snap({ safetyMode: "disabled" })), "stay-hidden");
+  // 属性：host 禁用时永不 show-now/keep
+  for (const shown of [null, { safeMode: true }, { safeMode: false }]) {
+    for (const bad of [snap({ safetyMode: "disabled" }), snap({ invalid: true }), snap({ config: { enabled: false } })]) {
+      assert.ok(["terminate-disabled", "stay-hidden"].includes(hostCorrection(shown, bad)));
+    }
+  }
 });
